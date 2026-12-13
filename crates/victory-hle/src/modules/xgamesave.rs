@@ -17,12 +17,17 @@
 //! shortened) plus a hash of the exact name, so names differing only in
 //! case get different folders. Offline there is no cloud copy, so nothing
 //! ever needs a sync.
+//!
+//! R15 D1 (2026-12-12): one staged directory lasted 162 ms across a
+//! 173 ms frame. [SubmitUpdateAsync](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xgamesave/functions/xgamesavesubmitupdateasync)
+//! can leave the flushes to the provider. Reserve the operation's place
+//! before dispatch, own its bytes, and report completion only after commit.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -68,11 +73,51 @@ const MANIFEST: &str = "manifest";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
 
-/// Every save operation, so none sees another's half-made version.
-static SAVES: Mutex<()> = Mutex::new(());
+/// Serialise the same operations as the old save mutex, in admission
+/// order. A worker scheduled late must not overwrite a more recent save,
+/// nor may a synchronous read or delete overtake a queued submission.
+static SAVES: Mutex<std::collections::VecDeque<u64>> = Mutex::new(std::collections::VecDeque::new());
+static NEXT_SAVE: Condvar = Condvar::new();
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
-    SAVES.lock().unwrap_or_else(|e| e.into_inner())
+struct SaveTurn(u64);
+
+impl SaveTurn {
+    fn reserve() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static ID: AtomicU64 = AtomicU64::new(0);
+        let id = ID.fetch_add(1, Ordering::Relaxed);
+        SAVES.lock().unwrap_or_else(|e| e.into_inner()).push_back(id);
+        Self(id)
+    }
+
+    fn enter(self) -> Self {
+        let queue = SAVES.lock().unwrap_or_else(|e| e.into_inner());
+        drop(NEXT_SAVE.wait_while(queue, |q| q.front() != Some(&self.0)).unwrap_or_else(|e| e.into_inner()));
+        self
+    }
+}
+
+impl Drop for SaveTurn {
+    fn drop(&mut self) {
+        // A rejected XAsyncBegin drops the closure without ever entering.
+        let mut q = SAVES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = q.iter().position(|&id| id == self.0) {
+            q.remove(i);
+            if i == 0 {
+                NEXT_SAVE.notify_all();
+            }
+        }
+    }
+}
+
+fn saves_lock() -> SaveTurn {
+    SaveTurn::reserve().enter()
+}
+
+/// A normal suspend must give accepted updates a chance to finish
+/// before process exit. The existing suspend deadline remains in force.
+pub(super) fn drain() {
+    drop(saves_lock());
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -388,6 +433,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -423,7 +469,8 @@ impl Provider {
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
-        containers(&root); // converts old containers now
+        let count = containers(&root).len(); // converts old containers now
+        tracing::info!(root = %root.display(), containers = count, "game save provider opened");
         Ok(Provider { root })
     }
 
@@ -474,7 +521,13 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
+        self.submit_in_order(SaveTurn::reserve(), false)
+    }
+
+    fn submit_in_order(&self, turn: SaveTurn, background: bool) -> HRESULT {
+        let began = std::time::Instant::now();
+        let _saves = turn.enter();
+        let waited = began.elapsed();
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -482,6 +535,7 @@ impl Update {
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
+            tracing::warn!(container = %self.name, "game save: container hash collision, refusing write");
             return NO_ACCESS;
         }
         // The blobs after the update: name → new data or the kept file.
@@ -507,6 +561,12 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
+            tracing::warn!(
+                container = %self.name,
+                written,
+                max = MAX_UPDATE,
+                "game save: update exceeds maximum size"
+            );
             return UPDATE_TOO_BIG;
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
@@ -516,20 +576,43 @@ impl Update {
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+        let used = used_bytes(root);
+        if let Some(hr) = no_room(written as u64, replaced, used, free) {
+            tracing::warn!(
+                container = %self.name,
+                written,
+                replaced,
+                used,
+                free,
+                hr = format_args!("{:#010x}", hr as u32),
+                "game save: insufficient quota or disk space"
+            );
             return hr;
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let number = current.as_ref().map_or(1, |v| v.highest + 1);
+        let writing = std::time::Instant::now();
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
+        let commit_ms = writing.elapsed().as_secs_f64() * 1000.0;
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
             step();
         }
+        tracing::info!(
+            container = %self.name,
+            version = number,
+            blobs = blobs.len(),
+            written,
+            background,
+            wait_ms = waited.as_secs_f64() * 1000.0,
+            commit_ms,
+            total_ms = began.elapsed().as_secs_f64() * 1000.0,
+            "game save committed"
+        );
         S_OK
     }
 }
@@ -551,6 +634,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     }
     step();
     let _ = std::fs::remove_dir_all(&gone);
+    tracing::info!(container = name, "game save container deleted");
     S_OK
 }
 
@@ -739,6 +823,7 @@ extern "system" fn container_info(
         return E_INVALIDARG;
     };
     if !valid_container(&name) {
+        tracing::warn!(container = %name, "game save: invalid container name");
         return INVALID_CONTAINER_NAME;
     }
     report(&p.root, |n| n == name, context, callback);
@@ -769,6 +854,7 @@ extern "system" fn create_container(
         return E_INVALIDARG;
     };
     if !valid_container(&name) {
+        tracing::warn!(container = %name, "game save: invalid container name");
         return INVALID_CONTAINER_NAME;
     }
     put(out, give(p.container(&name)))
@@ -921,6 +1007,13 @@ extern "system" fn write_blob(
         return E_INVALIDARG;
     }
     if size > MAX_UPDATE {
+        tracing::warn!(
+            container = %update.name,
+            blob = %name,
+            size,
+            max = MAX_UPDATE,
+            "game save: blob exceeds maximum update size"
+        );
         return UPDATE_TOO_BIG;
     }
     let data = if size == 0 {
@@ -945,8 +1038,17 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let identity = (&raw const SUBMIT).cast();
+    let Some(update) = get(update).cloned() else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    // The update handle and caller's input buffers need not survive the
+    // return. Only the owned snapshot and its reservation cross threads.
+    let turn = SaveTurn::reserve();
+    xasync::pending_with(block, identity, move || {
+        let hr = update.submit_in_order(turn, true);
+        if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+    })
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();

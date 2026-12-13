@@ -1745,7 +1745,7 @@ pub(crate) fn line(frames: f64) {
             ck[0], ck[1], ck[2], ck[3], ck[6], ck[4], ck[5],
             pb[0] / 1e6, pb[1] / 1e6, pb[2] / 1e6, pb[3], pb[4], pb[5]
         );
-        crate::draw::prof_line(frames);
+        crate::draw::prof_line(frames, &ck);
     }
     #[cfg(feature = "diagnostics")]
     if repeat::on() {
@@ -1938,6 +1938,13 @@ macro_rules! plain {
             }
             true
         }
+        /// Symbolic name for a `Plain` opcode, used only in error diagnostics.
+        fn plain_name(op: u64) -> Option<&'static str> {
+            match op {
+                $(n if n == Plain::$op as u64 => Some(stringify!($op)),)*
+                _ => None,
+            }
+        }
     };
 }
 
@@ -2014,6 +2021,107 @@ const HWRT: u64 = after(18);
 /// Lightweight boundary between consecutive small Direct guest recordings
 /// coalesced onto one open `HostList` (`VICTORY_THIN_COALESCE_LISTS`).
 const SOFT_RESET: u64 = after(19);
+
+/// Number of recent thin-stream opcodes kept per worker thread for forensic
+/// logging if `ID3D12GraphicsCommandList::Close()` fails with `E_INVALIDARG`.
+const LAST_OPS_LEN: usize = 32;
+
+/// Zero-allocation, lock-free thread-local ring of the last 32 thin opcodes
+/// replayed on the current worker thread. Uses `Cell` so pushing an op is a
+/// couple of inline stores with no `RefCell` borrow check on the hot path.
+struct LastOpsRing {
+    buf: [std::cell::Cell<(u16, u64, u64)>; LAST_OPS_LEN],
+    len: std::cell::Cell<usize>,
+}
+
+impl LastOpsRing {
+    const fn new() -> Self {
+        Self {
+            buf: [const { std::cell::Cell::new((u16::MAX, 0, 0)) }; LAST_OPS_LEN],
+            len: std::cell::Cell::new(0),
+        }
+    }
+
+    #[inline]
+    fn clear(&self) {
+        self.len.set(0);
+    }
+
+    #[inline]
+    fn push(&self, op: u16, w0: u64, w1: u64) {
+        let idx = self.len.get();
+        self.buf[idx & (LAST_OPS_LEN - 1)].set((op, w0, w1));
+        self.len.set(idx.wrapping_add(1));
+    }
+
+    fn format(&self) -> String {
+        let len = self.len.get();
+        let count = len.min(LAST_OPS_LEN);
+        if count == 0 {
+            return String::from("<none>");
+        }
+        let start = len.wrapping_sub(count);
+        let mut out = String::with_capacity(count * 24);
+        use std::fmt::Write;
+        for k in 0..count {
+            if k > 0 {
+                out.push_str(" -> ");
+            }
+            let (op, w0, w1) = self.buf[start.wrapping_add(k) & (LAST_OPS_LEN - 1)].get();
+            let _ = write!(out, "{}({w0:#x},{w1:#x})", op_name(u64::from(op)));
+        }
+        out
+    }
+}
+
+fn op_name(op: u64) -> &'static str {
+    if let Some(name) = plain_name(op) {
+        return name;
+    }
+    match op {
+        RESET => "RESET",
+        CLOSE => "CLOSE",
+        UPLOAD => "UPLOAD",
+        BARRIER => "BARRIER",
+        BARRIER_GROUPS => "BARRIER_GROUPS",
+        VIEWPORTS => "VIEWPORTS",
+        SCISSORS => "SCISSORS",
+        BLEND_FACTOR => "BLEND_FACTOR",
+        HEAPS => "HEAPS",
+        COMPUTE_CONSTANTS => "COMPUTE_CONSTANTS",
+        GRAPHICS_CONSTANTS => "GRAPHICS_CONSTANTS",
+        INDEX_BUFFER => "INDEX_BUFFER",
+        VERTEX_BUFFERS => "VERTEX_BUFFERS",
+        TARGETS => "TARGETS",
+        CLEAR_RTV => "CLEAR_RTV",
+        CLEAR_DSV => "CLEAR_DSV",
+        COPY_TEXTURE => "COPY_TEXTURE",
+        EXTERNAL => "EXTERNAL",
+        HWRT => "HWRT",
+        SOFT_RESET => "SOFT_RESET",
+        _ => "UNKNOWN",
+    }
+}
+
+thread_local! {
+    static THIN_LAST_OPS: LastOpsRing = const { LastOpsRing::new() };
+}
+
+/// Formats the last up to 32 thin-stream opcodes replayed on the current thread
+/// since its last `RESET`/`SOFT_RESET`. Called only on `Close()` error paths.
+pub(crate) fn format_last_ops() -> String {
+    THIN_LAST_OPS.with(LastOpsRing::format)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_last_ops_for_test() {
+    THIN_LAST_OPS.with(LastOpsRing::clear);
+}
+
+#[cfg(test)]
+pub(crate) fn record_last_op_for_test(op: u16, w0: u64, w1: u64) {
+    THIN_LAST_OPS.with(|r| r.push(op, w0, w1));
+}
 
 /// Appends a hardware RT acceleration-structure operation to the thin stream.
 pub(super) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
@@ -2345,6 +2453,16 @@ fn translate_prof(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, 
         calls += 1;
         if calls % 64 == 0 {
             skip = left();
+        }
+        if !skip || op == RESET || op == SOFT_RESET || op == CLOSE {
+            let w0 = w.first().copied().unwrap_or(0);
+            let w1 = w.get(1).copied().unwrap_or(0);
+            THIN_LAST_OPS.with(|ring| {
+                if op == RESET || op == SOFT_RESET {
+                    ring.clear();
+                }
+                ring.push(op as u16, w0, w1);
+            });
         }
         let t0 = prof.then(std::time::Instant::now);
         #[cfg(windows)]

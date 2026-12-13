@@ -9,16 +9,8 @@ use super::record::{COMPUTE, COPY_QUEUE, DEPTH, Data, Event, Kind, frequency};
 /// The process's threads at a moment.
 #[derive(Default)]
 pub(super) struct Threads {
-    /// By number: its processor cycles so far, its name, where it started.
-    all: HashMap<u32, (u64, String, usize)>,
-    /// The processor's clock and the performance counter then.
-    cycles: u64,
-    ticks: u64,
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+    /// By number: kernel + user time in 100 ns units, name, start address.
+    all: HashMap<u32, (Option<u64>, String, usize)>,
 }
 
 #[link(name = "ntdll")]
@@ -32,14 +24,21 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// Windows reports kernel and user time in 100 ns units. Keep both halves
+/// of FILETIME. Cycle counts can advance at a processor-dependent rate.
+/// https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadtimes
+fn thread_time(t: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+}
+
 impl Threads {
     pub(super) fn now() -> Threads {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE, LocalFree};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         };
         use windows_sys::Win32::System::Threading::{
-            GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_QUERY_INFORMATION,
+            GetCurrentProcessId, GetThreadDescription, GetThreadTimes, OpenThread, THREAD_QUERY_INFORMATION,
         };
         /// `ThreadQuerySetWin32StartAddress`.
         const START: i32 = 9;
@@ -61,8 +60,11 @@ impl Threads {
                 if entry.th32OwnerProcessID == own {
                     let thread = OpenThread(THREAD_QUERY_INFORMATION, 0, entry.th32ThreadID);
                     if !thread.is_null() {
-                        let (mut cycles, mut start, mut name) = (0, 0usize, std::ptr::null_mut());
-                        QueryThreadCycleTime(thread, &mut cycles);
+                        let (mut start, mut name) = (0usize, std::ptr::null_mut());
+                        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+                        let cpu = (GetThreadTimes(thread, &mut created, &mut exited, &mut kernel, &mut user) != 0)
+                            .then(|| thread_time(kernel) + thread_time(user));
                         NtQueryInformationThread(thread, START, (&raw mut start).cast(), 8, std::ptr::null_mut());
                         let mut text = String::new();
                         if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
@@ -71,15 +73,13 @@ impl Threads {
                             LocalFree(name.cast());
                         }
                         CloseHandle(thread);
-                        threads.all.insert(entry.th32ThreadID, (cycles, text, start));
+                        threads.all.insert(entry.th32ThreadID, (cpu, text, start));
                     }
                 }
                 more = Thread32Next(snapshot, &mut entry) != 0;
             }
             CloseHandle(snapshot);
-            threads.cycles = std::arch::x86_64::_rdtsc();
         }
-        threads.ticks = super::record::ticks();
         threads
     }
 }
@@ -498,6 +498,80 @@ fn by_cause(parts: &[Part], label: &dyn Fn(u32) -> String) -> Vec<(String, u64)>
     sums
 }
 
+/// Count only consecutive observations in the same uncovered interval.
+/// A wake, a span or a missing counter breaks the pair. The raw counter
+/// cannot be converted into elapsed time (QueryThreadCycleTime remarks).
+/// https://learn.microsoft.com/windows/win32/api/realtimeapiset/nf-realtimeapiset-querythreadcycletime
+fn outside_activity(events: &[Event], parts: &[Part]) -> BTreeMap<u32, (u64, usize, usize, usize)> {
+    let mut by_thread = BTreeMap::<u32, (u64, usize, usize, usize)>::new();
+    for p in parts.iter().filter(|p| p.cause == OUTSIDE) {
+        let counts = by_thread.entry(p.thread).or_default();
+        counts.0 += p.to - p.from;
+        let first = events.partition_point(|e| e.t0 < p.from);
+        let mut previous = 0;
+        for e in events[first..].iter().take_while(|e| e.t0 < p.to) {
+            if e.thread == p.thread && e.kind == Kind::Sample {
+                counts.1 += 1;
+                if previous != 0 && e.b >= previous {
+                    counts.2 += 1;
+                    counts.3 += usize::from(e.b > previous);
+                }
+                previous = e.b;
+            }
+        }
+    }
+    by_thread
+}
+
+/// K22 frame 26: the submitter waited 56 ms. How much of that window
+/// fell between stamped submissions while the next sender was waiting
+/// and copies were being refreshed? The three times overlap. Never call
+/// an unstamped submission a gap (the stamp pool can run out mid-trace).
+fn before_wake(trace: &Trace, refreshes: &[(u64, u64)], from: u64, to: u64) -> Option<(u64, u64)> {
+    let first = trace.runs.iter().rposition(|r| r.on.0 != 0 && r.on.0 <= from)?;
+    let mut reach = trace.runs[first].on.1;
+    if reach < trace.runs[first].on.0 || from >= to {
+        return None;
+    }
+    let mut gaps = 0;
+    let mut overlap = 0;
+    for run in &trace.runs[first + 1..] {
+        if reach >= to {
+            break;
+        }
+        let (start, end) = run.on;
+        if start == 0 || end < start {
+            return None;
+        }
+        let lo = reach.max(from);
+        let hi = start.min(to);
+        if hi > lo {
+            gaps += hi - lo;
+            if let Some(waits) = trace.waits.get(&run.thread) {
+                // Both lists can overlap internally. Count each tick once,
+                // even if a kernel wait is nested inside another wait.
+                let mut earliest = hi;
+                let end = waits.partition_point(|w| w.t1 <= lo);
+                for w in waits[end..].iter().rev() {
+                    let a = w.t0.max(lo);
+                    let b = w.t1.min(earliest);
+                    if a >= b {
+                        continue;
+                    }
+                    earliest = a;
+                    let mut cursor = a;
+                    for &(x, y) in refreshes.iter().take_while(|&&(x, _)| x < b) {
+                        overlap += y.min(b).saturating_sub(cursor.max(x));
+                        cursor = cursor.max(y);
+                    }
+                }
+            }
+        }
+        reach = reach.max(end);
+    }
+    (reach >= to).then_some((gaps, overlap))
+}
+
 /// The summary.
 pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]], before: &Threads, after: &Threads) -> String {
     let mut text = String::new();
@@ -518,6 +592,12 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
     };
     let _ = writeln!(text, "{} frames in {:.1} ms ({:.1} ms a frame); {} events", frames, ms(stop - start), ms(stop - start) / frames, trace.events.len());
 
+    let refreshes = super::record::sample_maps().then(|| {
+        trace.events.iter()
+            .filter(|e| e.kind == Kind::Span && e.name == "submit: refreshes ahead of writes")
+            .map(|e| (e.t0, e.t1))
+            .collect::<Vec<_>>()
+    });
     // The chains.
     let mut all: Vec<Part> = Vec::new();
     for pair in trace.frames.windows(2) {
@@ -525,6 +605,29 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         let _ = writeln!(text, "\nframe of {:.1} ms, present on {}: the chain it came out of, by cause", ms(pair[1].0 - pair[0].0), label(pair[1].1));
         for (cause, sum) in by_cause(&chain, &label).into_iter().take(24) {
             let _ = writeln!(text, "  {:7.2} ms  {cause}", ms(sum));
+        }
+        if let Some(refreshes) = &refreshes {
+            for (id, (dt, samples, pairs, advanced)) in outside_activity(&trace.events, &chain) {
+                if ms(dt) >= 2.0 {
+                    let _ = writeln!(text, "  uncovered thread {id}: {samples} samples, counter advanced in {advanced}/{pairs} pairs");
+                    let (from, (to, presenter)) = (pair[0].0, pair[1]);
+                    let wake = trace.waits.get(&presenter).into_iter().flatten()
+                        .filter(|w| w.fence == 0 && w.t1 > from && w.t1 <= to)
+                        .filter_map(|w| trace.waker(presenter, w))
+                        .find(|&(other, at)| other == id && at > from);
+                    if let Some((_, at)) = wake {
+                        match before_wake(trace, refreshes, from, at) {
+                            Some((gaps, shared)) => {
+                                let _ = writeln!(text, "    {:.2} ms to first wake by {id}, {:.2} ms between stamped submissions, \
+                                    {:.2} ms of those with sender waiting during refresh", ms(at - from), ms(gaps), ms(shared));
+                            }
+                            None => {
+                                let _ = writeln!(text, "    incomplete GPU timestamps before wake by {id}");
+                            }
+                        }
+                    }
+                }
+            }
         }
         all.extend(chain);
     }
@@ -593,19 +696,19 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
     );
 
     // Threads.
-    let rate = (after.cycles.saturating_sub(before.cycles)) as f64 / ms(after.ticks.saturating_sub(before.ticks)).max(1e-9);
     let mut threads: Vec<(u32, f64, u64)> = after
         .all
         .iter()
-        .map(|(&id, t)| {
-            let ran = t.0.saturating_sub(before.all.get(&id).map_or(0, |b| b.0)) as f64 / rate.max(1e-9);
+        .filter_map(|(&id, t)| {
+            let initial = before.all.get(&id).map_or(Some(0), |b| b.0)?;
+            let ran = t.0?.checked_sub(initial)? as f64 / 10_000.0;
             let waits = trace.waits.get(&id).map_or(&[][..], |w| w);
             let waited = waits.iter().map(|w| w.t1.min(stop).saturating_sub(w.t0.max(start))).sum();
-            (id, ran, waited)
+            Some((id, ran, waited))
         })
         .collect();
     threads.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let _ = writeln!(text, "\nthreads, per frame: running, waiting in what is wrapped, outermost spans of ours");
+    let _ = writeln!(text, "\nthreads, per frame: snapshot kernel + user time, waiting in what is wrapped, outermost spans of ours");
     for (id, ran, waited) in threads.into_iter().filter(|t| t.1 / frames >= 0.2).take(60) {
         let mut sums: BTreeMap<&str, u64> = BTreeMap::new();
         let mut reach = 0;
@@ -734,10 +837,11 @@ pub(super) fn chrome(
                 let stack: Vec<String> = stack.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
                 write!(
                     out,
-                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"stack\":\"{}\"}}}}",
+                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"stack\":\"{}\",\"cycles\":{}}}}}",
                     escaped(&names.of(e.a as usize)),
                     e.a,
-                    stack.join(" ")
+                    stack.join(" "),
+                    e.b
                 )?;
             }
             Kind::Frame => write!(out, ",\n{{\"ph\":\"i\",\"s\":\"g\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"a frame ends\"}}")?,

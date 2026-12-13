@@ -181,15 +181,28 @@ fn write_back() -> bool {
     crate::toggled!("VICTORY_SEND_WB")
 }
 
+/// Maximum DXGI local VRAM budget percentage (`VICTORY_BAR_BUDGET_PERCENT`,
+/// default `82`, clamped `50..=92`) up to which `VICTORY_SEND_BAR` and
+/// `VICTORY_CROSS_BAR` allocate Resizable BAR `GPU_UPLOAD` slabs.
+pub(super) fn parse_bar_budget_percent(raw: Option<&str>) -> u128 {
+    raw.and_then(|v| v.trim().parse::<u128>().ok()).unwrap_or(82).clamp(50, 92)
+}
+
+pub(super) fn bar_budget_percent() -> u128 {
+    static PCT: OnceLock<u128> = OnceLock::new();
+    *PCT.get_or_init(|| parse_bar_budget_percent(std::env::var("VICTORY_BAR_BUDGET_PERCENT").ok().as_deref()))
+}
+
 fn bar_room_available(host: &Host, alloc: u64) -> bool {
     // BAR `GPU_UPLOAD` lives in discrete VRAM (not host RAM), so using it when
     // VRAM has headroom actually relieves host RAM pressure. Only gate on our
-    // VRAM pool cap and live DXGI VRAM budget (< 82%).
+    // VRAM pool cap and live DXGI VRAM budget (< `VICTORY_BAR_BUDGET_PERCENT`, default 82%).
     if BAR_SEND_BYTES.load(Ordering::Relaxed).saturating_add(alloc) > BAR_POOL_MOST {
         return false;
     }
+    let pct = bar_budget_percent();
     host.video_memory()
-        .is_none_or(|[budget, used, ..]| budget == 0 || u128::from(used + alloc) * 100 < u128::from(budget) * 82)
+        .is_none_or(|[budget, used, ..]| budget == 0 || u128::from(used + alloc) * 100 < u128::from(budget) * pct)
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
@@ -456,17 +469,26 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         let mut mapping: Option<crate::shadow::CpuMapping<'_>> = None;
         let mut to = to as *mut [u32; 2];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            if !mapping.as_ref().is_some_and(|m| m.covers(a, b - a)) {
-                mapping = Some(shadow.card_data_range(a, b - a));
+            let run_bytes = b - a;
+            if !mapping.as_ref().is_some_and(|m| m.covers(a, run_bytes)) {
+                mapping = Some(shadow.card_data_range(a, run_bytes));
             }
             let base = mapping.as_ref().unwrap();
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's CPU-side mapping; staging into a
-                // 64-byte-aligned 4 KiB L1 stack buffer bursts full cache lines
-                // into Write-Combined `UPLOAD`/`GPU_UPLOAD` memory.
-                let word = unsafe { base.ptr_at(offset).cast::<u32>().read_unaligned() };
-                stage.0[staged] = [offset as u32, word];
-                staged += 1;
+            // SAFETY: `mapping` covers `[a, b)` with `run_bytes` a multiple of 4.
+            let mut src = base.ptr_at(a).cast::<u32>();
+            let mut off = a as u32;
+            let mut rem = run_bytes / 4;
+            while rem > 0 {
+                let take = rem.min(stage.0.len() - staged);
+                // SAFETY: `src` is valid for `take` u32s inside `mapping`, and
+                // `stage.0[staged..staged + take]` is inside the 512-entry stack buffer.
+                unsafe {
+                    pack_pairs(src, off, stage.0.as_mut_ptr().add(staged), take);
+                    src = src.add(take);
+                }
+                off = off.wrapping_add((take * 4) as u32);
+                staged += take;
+                rem -= take;
                 if staged == stage.0.len() {
                     // SAFETY: `to` has exact reserved room for all pairs in `ranges`.
                     unsafe {
@@ -764,26 +786,150 @@ impl Own {
     }
 }
 
+/// Packs `count` contiguous `u32` words from `src` into `(offset, word)` pairs
+/// at `dst` starting at byte offset `off`, advancing `off` by `4` per word.
+/// Uses AVX2 8-pair (64-byte) interleaving for `count >= 8`, avoiding
+/// per-dword `ptr_at` address arithmetic and inner flush branches.
+///
+/// # Safety
+/// `src` must be valid for reading `count * 4` bytes (unaligned permitted) and
+/// `dst` must be valid for writing `count` `[u32; 2]` entries without overlap.
+#[inline]
+pub(super) unsafe fn pack_pairs(src: *const u32, off: u32, dst: *mut [u32; 2], count: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if count >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 detected dynamically above; caller guarantees valid ranges.
+        unsafe { pack_pairs_avx2(src, off, dst, count) };
+        return;
+    }
+    let mut i = 0usize;
+    while i < count {
+        // SAFETY: `i < count`, valid read/write within caller-guaranteed bounds.
+        unsafe {
+            let word = src.add(i).read_unaligned();
+            dst.add(i).write([off.wrapping_add((i * 4) as u32), word]);
+        }
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_pairs_avx2(mut src: *const u32, mut off: u32, mut dst: *mut [u32; 2], mut count: usize) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_add_epi32, _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_set1_epi32, _mm256_setr_epi32,
+        _mm256_storeu_si256, _mm256_unpackhi_epi32, _mm256_unpacklo_epi32,
+    };
+    let mut offs = _mm256_add_epi32(
+        _mm256_set1_epi32(off as i32),
+        _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28),
+    );
+    let step = _mm256_set1_epi32(32);
+    while count >= 8 {
+        // SAFETY: `count >= 8` => `src` has >= 32 bytes and `dst` has >= 64 bytes.
+        unsafe {
+            let vals = _mm256_loadu_si256(src.cast::<__m256i>());
+            let lo = _mm256_unpacklo_epi32(offs, vals);
+            let hi = _mm256_unpackhi_epi32(offs, vals);
+            let p0 = _mm256_permute2x128_si256::<0x20>(lo, hi);
+            let p1 = _mm256_permute2x128_si256::<0x31>(lo, hi);
+            _mm256_storeu_si256(dst.cast::<__m256i>(), p0);
+            _mm256_storeu_si256(dst.add(4).cast::<__m256i>(), p1);
+            src = src.add(8);
+            dst = dst.add(8);
+        }
+        offs = _mm256_add_epi32(offs, step);
+        off = off.wrapping_add(32);
+        count -= 8;
+    }
+    let mut i = 0usize;
+    while i < count {
+        // SAFETY: `i < count` within remaining tail bounds.
+        unsafe {
+            let word = src.add(i).read_unaligned();
+            dst.add(i).write([off.wrapping_add((i * 4) as u32), word]);
+        }
+        i += 1;
+    }
+}
+
 /// Streams bytes from CPU memory into Write-Combined PCIe BAR (`GPU_UPLOAD`)
-/// memory using 32-byte-aligned AVX2 non-temporal stores (`_mm256_stream_si256`)
-/// in 128-byte bursts so Zen 4 fills WC combining buffers cleanly without
+/// memory using 64-byte-aligned AVX-512F non-temporal stores
+/// (`_mm512_stream_si512`, full cache-line bursts on Zen 4/5+) or 32-byte AVX2
+/// (`_mm256_stream_si256`) so WC combining buffers fill cleanly without
 /// polluting L1/L2/3D V-Cache. Caller invokes [`flush_wc_stores`] after a
 /// thread finishes its batch of WC copies.
 ///
 /// # Safety
 /// Same requirements as `std::ptr::copy_nonoverlapping(src, dst, len)`.
 #[inline]
-unsafe fn copy_to_send(src: *const u8, dst: *mut u8, len: usize, stream_wc: bool) {
+pub(super) unsafe fn copy_to_send(src: *const u8, dst: *mut u8, len: usize, stream_wc: bool) {
     #[cfg(target_arch = "x86_64")]
-    if stream_wc && len >= 256 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 detected dynamically above; caller upholds pointer validity
-        // and non-overlap for `len` bytes.
-        unsafe { copy_wc_avx2(src, dst, len) };
-        return;
+    if stream_wc && len >= 256 {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F detected dynamically above; caller upholds pointer
+            // validity and non-overlap for `len` bytes.
+            unsafe { copy_wc_avx512(src, dst, len) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 detected dynamically above; caller upholds pointer validity
+            // and non-overlap for `len` bytes.
+            unsafe { copy_wc_avx2(src, dst, len) };
+            return;
+        }
     }
     let _ = stream_wc;
     // SAFETY: caller guarantees valid non-overlapping `src` and `dst` of `len` bytes.
     unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+unsafe fn copy_wc_avx512(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+    use std::arch::x86_64::{__m512i, _mm512_loadu_epi32, _mm512_stream_si512};
+    let misalign = (dst as usize) & 63;
+    if misalign != 0 {
+        let head = (64 - misalign).min(len);
+        // SAFETY: `head <= len`, valid non-overlapping prefix.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        // SAFETY: advancing by `head <= len`.
+        src = unsafe { src.add(head) };
+        // SAFETY: advancing by `head <= len`; `dst` is now 64-byte aligned.
+        dst = unsafe { dst.add(head) };
+        len -= head;
+    }
+    while len >= 256 {
+        // SAFETY: `dst` is 64-byte aligned and `len >= 256`; `src` is valid for 256 bytes.
+        unsafe {
+            let v0 = _mm512_loadu_epi32(src.cast::<i32>());
+            let v1 = _mm512_loadu_epi32(src.add(64).cast::<i32>());
+            let v2 = _mm512_loadu_epi32(src.add(128).cast::<i32>());
+            let v3 = _mm512_loadu_epi32(src.add(192).cast::<i32>());
+            _mm512_stream_si512(dst.cast::<__m512i>(), v0);
+            _mm512_stream_si512(dst.add(64).cast::<__m512i>(), v1);
+            _mm512_stream_si512(dst.add(128).cast::<__m512i>(), v2);
+            _mm512_stream_si512(dst.add(192).cast::<__m512i>(), v3);
+            src = src.add(256);
+            dst = dst.add(256);
+        }
+        len -= 256;
+    }
+    while len >= 64 {
+        // SAFETY: `dst` is 64-byte aligned and `len >= 64`.
+        unsafe {
+            let v = _mm512_loadu_epi32(src.cast::<i32>());
+            _mm512_stream_si512(dst.cast::<__m512i>(), v);
+            src = src.add(64);
+            dst = dst.add(64);
+        }
+        len -= 64;
+    }
+    if len > 0 {
+        // SAFETY: remaining tail `len < 64` inside original slice.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn nested_dlss_pairs_keep_their_own_kind_in_the_ring() {
+    for kind in [Kind::Sync, Kind::Check, Kind::Lists, Kind::Pipeline, Kind::DlssInputs, Kind::DlssSr, Kind::HudlessCopy] {
+        assert_eq!(Kind::from_u8(kind as u8), kind);
+    }
+}
+
+#[test]
+fn delayed_dlss_averages_use_completed_passes_including_sub_microsecond_work() {
+    let mut interval = Samples::default();
+    for us in [0, 430, 850, 210] {
+        interval.add(us);
+    }
+    let report = std::mem::take(&mut interval);
+    assert_eq!((report.count, report.total_us, report.max_us), (4, 1490, 850));
+    assert_eq!((interval.count, interval.total_us, interval.max_us), (0, 0, 0));
+}
+
+#[test]
 fn a_list_is_named_by_the_pipelines_it_binds() {
     let mut names = std::collections::BTreeSet::new();
     assert_eq!(name_of(&names), "no pipeline (copies, clears, barriers)");

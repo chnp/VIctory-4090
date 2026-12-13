@@ -731,7 +731,7 @@ pub(crate) fn keep_low_priority_off_title(what: &str) {
 /// cores when the worker CCD is saturated (`VICTORY_STREAMING_SPILL`, default
 /// on via `toggled!`), using soft CCD1 ideal-processor hints while strictly
 /// excluding `victory-submit`'s dedicated core.
-fn streaming_spill_on() -> bool {
+pub(crate) fn streaming_spill_on() -> bool {
     crate::toggled!("VICTORY_STREAMING_SPILL")
 }
 

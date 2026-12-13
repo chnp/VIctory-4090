@@ -244,8 +244,8 @@ pub(crate) struct Shadow {
     /// ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
     /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
-    /// 0 not known yet, 1 no, 2 yes.
-    wc: AtomicU8,
+    /// Mapping generation and the answer in the low bit. Zero is unknown.
+    wc: AtomicU64,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
     /// A single-view copy of off-element bytes created by [`exact`].
@@ -568,41 +568,79 @@ fn land_echo() -> bool {
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Title memory the title asked for write-combined (the console's 0x400
-/// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
-static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+/// Disjoint live pieces, ordered by start. Keep the original base across
+/// decommits: releasing one allocation must not forget a neighbour or
+/// leave the tail of a previously split allocation marked write-combined.
+/// Adapted from upstream 98dc087d with independent release boundaries.
+#[derive(Clone, Copy)]
+struct WcPiece {
+    lo: u64,
+    hi: u64,
+    base: u64,
+}
 
-/// The title asked for `[at, at + len)` write-combined: its CPU writes the
-/// memory and does not read it (reads of such memory are uncached on the
-/// console, the GDK's read-back memory is cacheable).
-pub fn title_memory_write_combined(at: usize, len: usize) {
+static WRITE_COMBINED: RwLock<Vec<WcPiece>> = RwLock::new(Vec::new());
+static WC_GENERATION: AtomicU64 = AtomicU64::new(2);
+
+fn replace_wc(at: usize, len: usize, add: bool) {
+    let lo = at as u64;
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
     if len == 0 {
-        return;
-    }
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.push((at as u64, (at + len) as u64));
-}
-
-/// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
-/// write-combined regions in it are forgotten.
-pub(crate) fn write_combined_freed(at: usize, len: usize) {
-    let (at, end) = (at as u64, at.saturating_add(len) as u64);
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.retain(|&(from, to)| {
-        if len == 0 {
-            from != at
-        } else {
-            to <= at || from >= end
+        if add {
+            return;
         }
-    });
+        let count = all.len();
+        all.retain(|piece| piece.base != lo);
+        if all.len() == count {
+            return;
+        }
+    } else {
+        let hi = at.saturating_add(len) as u64;
+        if lo >= hi {
+            return;
+        }
+        let first = all.partition_point(|p| p.hi <= lo);
+        let last = first + all[first..].partition_point(|p| p.lo < hi);
+        if first == last && !add {
+            return;
+        }
+        let old = &all[first..last];
+        if add && old.len() == 1 && old[0].base == lo && old[0].lo == lo && old[0].hi >= hi {
+            return;
+        }
+        let left = old.first().filter(|p| p.lo < lo).map(|p| WcPiece { hi: lo, ..*p });
+        let right = old.last().filter(|p| p.hi > hi).map(|p| WcPiece { lo: hi, ..*p });
+        let new = add.then_some(WcPiece { lo, hi, base: lo });
+        all.splice(first..last, [left, new, right].into_iter().flatten());
+    }
+    WC_GENERATION.fetch_add(2, Ordering::Release);
 }
 
-/// Whether all of `[start, start + len)` lies in write-combined title memory
-/// (in one region the title asked for so: regions are hundreds of MB to GB).
+pub fn title_memory_write_combined(at: usize, len: usize) {
+    replace_wc(at, len, true);
+}
+
+pub(crate) fn write_combined_freed(at: usize, len: usize) {
+    replace_wc(at, len, false);
+}
+
 fn is_write_combined(start: u64, len: u64) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
     let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
-    all.iter()
-        .any(|&(from, to)| from <= start && start + len <= to)
+    let first = all.partition_point(|p| p.hi <= start);
+    let mut next = start;
+    for piece in &all[first..] {
+        if piece.lo > next {
+            break;
+        }
+        if piece.hi >= end {
+            return len != 0;
+        }
+        next = piece.hi;
+    }
+    false
 }
 
 /// Title memory the title asked for with read-only GPU page protection
@@ -706,11 +744,6 @@ pub fn title_memory_gpu_writable(at: usize, len: usize) {
     }
     *all = next;
     update_gpu_ro_bounds(&all);
-}
-
-/// Lock-free check whether any GPU-read-only interval extends past `at`.
-pub(crate) fn has_gpu_readonly_from(at: usize) -> bool {
-    GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) > at as u64
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: fallback when the caller
@@ -955,25 +988,9 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
     runs
 }
 
-/// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
-/// 12 MB this way and finds 80,000 runs.
-fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
-    #[cfg(target_arch = "x86_64")]
-    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor has AVX2, and the lengths are the same.
-        return unsafe { word_runs_avx2(title, held) };
-    }
-    dword_runs(at, title, held, 0)
-}
-
-/// # Safety
-/// AVX2, and two slices of one length, whole words.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
-    use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut push = |from: usize, len: usize| match runs.last_mut() {
+#[inline]
+fn push_word_run(runs: &mut Vec<(usize, usize)>, from: usize, len: usize) {
+    match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => {
             if runs.is_empty() {
@@ -981,7 +998,103 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
             }
             runs.push((from, len));
         }
-    };
+    }
+}
+
+/// [`dword_runs`] with no gap, appending `(base_off + offset, len)` directly
+/// into `runs` so callers can reuse thread-local scratch storage without
+/// per-page heap allocations. Uses native 512-bit AVX-512F comparisons on
+/// Zen 4/5+ (`_mm512_cmpneq_epi32_mask`), falling back to AVX2 then scalar.
+fn word_runs_into(at: usize, title: &[u8], held: &[u8], base_off: usize, runs: &mut Vec<(usize, usize)>) {
+    #[cfg(target_arch = "x86_64")]
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: CPU supports AVX-512F and both slices have equal 4-byte-multiple lengths.
+            unsafe { word_runs_avx512_into(title, held, base_off, runs) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU supports AVX2 and both slices have equal 4-byte-multiple lengths.
+            unsafe { word_runs_avx2_into(title, held, base_off, runs) };
+            return;
+        }
+    }
+    for (r, m) in dword_runs(at, title, held, 0) {
+        push_word_run(runs, base_off + r, m);
+    }
+}
+
+/// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
+/// 12 MB this way and finds 80,000 runs.
+fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    word_runs_into(at, title, held, 0, &mut runs);
+    runs
+}
+
+/// # Safety
+/// AVX-512F, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+unsafe fn word_runs_avx512_into(title: &[u8], held: &[u8], base_off: usize, runs: &mut Vec<(usize, usize)>) {
+    use std::arch::x86_64::*;
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..4 {
+            // SAFETY: inside both slices (`i + 256 <= n`, `k < 4` => `+ 64 * k + 64 <= n`).
+            let mask = unsafe {
+                let tv = _mm512_loadu_epi32(title.as_ptr().add(i + 64 * k).cast::<i32>());
+                let hv = _mm512_loadu_epi32(held.as_ptr().add(i + 64 * k).cast::<i32>());
+                _mm512_cmpneq_epi32_mask(tv, hv)
+            };
+            differ |= u64::from(mask) << (16 * k);
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push_word_run(runs, base_off + i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i + 64 <= n {
+        // SAFETY: inside both slices (`i + 64 <= n`).
+        let mut differ = unsafe {
+            let tv = _mm512_loadu_epi32(title.as_ptr().add(i).cast::<i32>());
+            let hv = _mm512_loadu_epi32(held.as_ptr().add(i).cast::<i32>());
+            u32::from(_mm512_cmpneq_epi32_mask(tv, hv))
+        };
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push_word_run(runs, base_off + i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 32 {
+                break;
+            }
+            differ &= u32::MAX << (first + count);
+        }
+        i += 64;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            push_word_run(runs, base_off + i, 4);
+        }
+        i += 4;
+    }
+}
+
+/// # Safety
+/// AVX2, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_avx2_into(title: &[u8], held: &[u8], base_off: usize, runs: &mut Vec<(usize, usize)>) {
+    use std::arch::x86_64::*;
     let n = title.len();
     let mut i = 0;
     while i + 256 <= n {
@@ -999,7 +1112,7 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
         while differ != 0 {
             let first = differ.trailing_zeros();
             let count = (differ >> first).trailing_ones();
-            push(i + 4 * first as usize, 4 * count as usize);
+            push_word_run(runs, base_off + i + 4 * first as usize, 4 * count as usize);
             if first + count >= 64 {
                 break;
             }
@@ -1009,46 +1122,138 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     }
     while i + 4 <= n {
         if title[i..i + 4] != held[i..i + 4] {
-            push(i, 4);
+            push_word_run(runs, base_off + i, 4);
         }
         i += 4;
     }
-    runs
+}
+
+/// Fused single-pass [`word_runs_into`] + in-place update of `held` from
+/// `title`: writes each differing 64-byte AVX-512F (or 32-byte AVX2) chunk into
+/// `held` during the compare pass itself, appending `(base_off + offset, len)`
+/// directly into `runs`.
+fn word_runs_and_update_into(
+    at: usize,
+    title: &[u8],
+    held: &mut [u8],
+    base_off: usize,
+    runs: &mut Vec<(usize, usize)>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: CPU supports AVX-512F and both slices have equal 4-byte-multiple lengths.
+            unsafe { word_runs_and_update_avx512_into(title, held, base_off, runs) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU supports AVX2 and both slices have equal 4-byte-multiple lengths.
+            unsafe { word_runs_and_update_avx2_into(title, held, base_off, runs) };
+            return;
+        }
+    }
+    for (a, len) in dword_runs(at, title, held, 0) {
+        held[a..a + len].copy_from_slice(&title[a..a + len]);
+        push_word_run(runs, base_off + a, len);
+    }
 }
 
 /// Fused single-pass [`word_runs`] + in-place update of `held` from `title`:
-/// writes each differing 32-byte AVX2 chunk into `held` during the compare
-/// pass itself, avoiding a second pass and tens of thousands of tiny
-/// `copy_from_slice` calls per frame.
+/// writes each differing 64-byte AVX-512F / 32-byte AVX2 chunk into `held`
+/// during the compare pass itself, avoiding a second pass and tens of thousands
+/// of tiny `copy_from_slice` calls per frame.
 fn word_runs_and_update(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
-    #[cfg(target_arch = "x86_64")]
-    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor has AVX2, and the lengths are the same.
-        return unsafe { word_runs_and_update_avx2(title, held) };
-    }
-    let runs = dword_runs(at, title, held, 0);
-    for &(a, len) in &runs {
-        held[a..a + len].copy_from_slice(&title[a..a + len]);
-    }
+    let mut runs = Vec::new();
+    word_runs_and_update_into(at, title, held, 0, &mut runs);
     runs
+}
+
+/// # Safety
+/// AVX-512F, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+unsafe fn word_runs_and_update_avx512_into(
+    title: &[u8],
+    held: &mut [u8],
+    base_off: usize,
+    runs: &mut Vec<(usize, usize)>,
+) {
+    use std::arch::x86_64::*;
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..4 {
+            // SAFETY: inside both slices (`i + 256 <= n`, `k < 4`).
+            let mask = unsafe {
+                let tv = _mm512_loadu_epi32(title.as_ptr().add(i + 64 * k).cast::<i32>());
+                let hp = held.as_mut_ptr().add(i + 64 * k).cast::<i32>();
+                let hv = _mm512_loadu_epi32(hp);
+                let m = _mm512_cmpneq_epi32_mask(tv, hv);
+                if m != 0 {
+                    // Matching dwords in `tv` equal `hv`, so storing the whole
+                    // 64-byte cache line updates only differing dwords in one instruction.
+                    _mm512_storeu_epi32(hp, tv);
+                }
+                m
+            };
+            differ |= u64::from(mask) << (16 * k);
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push_word_run(runs, base_off + i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i + 64 <= n {
+        // SAFETY: inside both slices (`i + 64 <= n`).
+        let mut differ = unsafe {
+            let tv = _mm512_loadu_epi32(title.as_ptr().add(i).cast::<i32>());
+            let hp = held.as_mut_ptr().add(i).cast::<i32>();
+            let hv = _mm512_loadu_epi32(hp);
+            let m = _mm512_cmpneq_epi32_mask(tv, hv);
+            if m != 0 {
+                _mm512_storeu_epi32(hp, tv);
+            }
+            u32::from(m)
+        };
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push_word_run(runs, base_off + i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 32 {
+                break;
+            }
+            differ &= u32::MAX << (first + count);
+        }
+        i += 64;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            held[i..i + 4].copy_from_slice(&title[i..i + 4]);
+            push_word_run(runs, base_off + i, 4);
+        }
+        i += 4;
+    }
 }
 
 /// # Safety
 /// AVX2, and two slices of one length, whole words.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn word_runs_and_update_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+unsafe fn word_runs_and_update_avx2_into(
+    title: &[u8],
+    held: &mut [u8],
+    base_off: usize,
+    runs: &mut Vec<(usize, usize)>,
+) {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut push = |from: usize, len: usize| match runs.last_mut() {
-        Some((a, n)) if *a + *n == from => *n += len,
-        _ => {
-            if runs.is_empty() {
-                runs.reserve(128);
-            }
-            runs.push((from, len));
-        }
-    };
     let n = title.len();
     let mut i = 0;
     while i + 256 <= n {
@@ -1073,7 +1278,7 @@ unsafe fn word_runs_and_update_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize
         while differ != 0 {
             let first = differ.trailing_zeros();
             let count = (differ >> first).trailing_ones();
-            push(i + 4 * first as usize, 4 * count as usize);
+            push_word_run(runs, base_off + i + 4 * first as usize, 4 * count as usize);
             if first + count >= 64 {
                 break;
             }
@@ -1084,11 +1289,10 @@ unsafe fn word_runs_and_update_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize
     while i + 4 <= n {
         if title[i..i + 4] != held[i..i + 4] {
             held[i..i + 4].copy_from_slice(&title[i..i + 4]);
-            push(i, 4);
+            push_word_run(runs, base_off + i, 4);
         }
         i += 4;
     }
-    runs
 }
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
@@ -2013,7 +2217,7 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
-            wc: AtomicU8::new(0),
+            wc: AtomicU64::new(0),
             mapped: false,
             exact: false,
             slab: None,
@@ -2058,6 +2262,10 @@ impl Shadow {
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len, Ordering::Relaxed);
+            // No CPU readback, but a later indirect clamp must see this
+            // write even when the arguments alias a different buffer view.
+            // Keep the batch hazard from upstream 98dc087d.
+            list.note_batch_write(address, len);
             list.note_committed_write(self, address as usize, len as usize);
             return;
         }
@@ -2073,10 +2281,11 @@ impl Shadow {
     /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
+        let len = len.min(self.left(address));
         if self.place.is_some() {
+            list.note_batch_write(address, len);
             return;
         }
-        let len = len.min(self.left(address));
         if len == 0 {
             return;
         }
@@ -2085,6 +2294,10 @@ impl Shadow {
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len, Ordering::Relaxed);
+            // No CPU readback, but a later indirect clamp must see this
+            // write even when the arguments alias a different buffer view.
+            // Keep the batch hazard from upstream 98dc087d.
+            list.note_batch_write(address, len);
             list.note_pending_write(self, address as usize, len as usize);
             return;
         }
@@ -2126,26 +2339,26 @@ impl Shadow {
         list.note_pending_write(self, address as usize, len as usize);
     }
 
-    /// Whether all of the copy's title memory was asked for write-combined
-    /// ([`title_memory_write_combined`]); found once.
+    /// Cache only for this mapping generation. A streaming decommit or
+    /// re-registration can change the answer while this copy is retained.
     fn write_combined(&self) -> bool {
-        // 0 unknown, 1 no, 2 yes.
-        match self.wc.load(Ordering::Relaxed) {
-            1 => false,
-            2 => true,
-            _ => {
-                let wc = is_write_combined(self.start, self.len);
-                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
-                if wc {
-                    tracing::info!(
-                        start = format_args!("{:#x}", self.start),
-                        len = format_args!("{:#x}", self.len),
-                        "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
-                    );
-                }
-                wc
-            }
+        let generation = WC_GENERATION.load(Ordering::Acquire);
+        let old = self.wc.load(Ordering::Relaxed);
+        if old & !1 == generation {
+            return old & 1 != 0;
         }
+        let wc = is_write_combined(self.start, self.len);
+        // Tag with the generation read *before* the lookup. A concurrent
+        // change can cause a retry but cannot bless a stale answer.
+        self.wc.store(generation | u64::from(wc), Ordering::Relaxed);
+        if wc && old & 1 == 0 {
+            tracing::info!(
+                start = format_args!("{:#x}", self.start),
+                len = format_args!("{:#x}", self.len),
+                "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
+            );
+        }
+        wc
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -2974,40 +3187,107 @@ impl Shadow {
                 // SAFETY: `mapping` covers `[at, at + n)` and the caller holds
                 // the merge locks keeping other writers out of these bytes.
                 let held_full = unsafe { std::slice::from_raw_parts_mut(mapping.ptr_at(at), n) };
-                for &(s_lo, s_hi) in &sub_spans[..sub_n] {
-                    let s_len = s_hi - s_lo;
-                    let off = s_lo - lo;
-                    let title_slice = &mut title[..s_len];
-                    if !crate::host::read_into(s_lo as *const u8, title_slice) {
-                        return Ok(None);
-                    }
-                    let held_slice = &mut held_full[off..off + s_len];
-                    let runs = word_runs(s_lo, title_slice, held_slice);
-                    if runs.is_empty() {
-                        continue;
-                    }
-                    let copies = runs
+                let upcheck_on = crate::host::upcheck::on();
+                // Single-pass fused compare+update fast path: when every
+                // sub-span and `self.start` are 4-byte aligned, every run
+                // emitted by `word_runs_and_update_into` is 4-byte aligned, so
+                // `!goes_as_words` can only trigger on runs `> 256` bytes
+                // (`>= 260` bytes each). Reserving the strict worst-case count
+                // `sum(s_len / 260)` up front guarantees `left` can never run
+                // out mid-page, eliminating per-sub-span `Vec` allocations and
+                // ~100k/frame tiny `copy_from_slice` loops while refunding the
+                // unused reservation immediately afterwards.
+                let can_fuse = !upcheck_on
+                    && (self.start as usize).is_multiple_of(4)
+                    && sub_spans[..sub_n]
                         .iter()
-                        .filter(|&&(r, m)| !crate::host::goes_as_words(at + off + r, m))
-                        .count() as i64;
-                    if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
-                        return Err(());
+                        .all(|&(s_lo, s_hi)| s_lo.is_multiple_of(4) && (s_hi - s_lo).is_multiple_of(4));
+                let reserved = if can_fuse {
+                    let max_copies: i64 = sub_spans[..sub_n].iter().map(|&(a, b)| ((b - a) / 260) as i64).sum();
+                    if max_copies == 0 || left.fetch_sub(max_copies, Ordering::Relaxed) >= max_copies {
+                        Some(max_copies)
+                    } else {
+                        left.fetch_add(max_copies, Ordering::Relaxed);
+                        None
                     }
-                    let was = crate::host::upcheck::on().then(|| held_slice.to_vec());
-                    for &(r, m) in &runs {
-                        held_slice[r..r + m].copy_from_slice(&title_slice[r..r + m]);
-                        total_bytes += m as u64;
-                        let r_abs = off + r;
-                        match all_runs.last_mut() {
-                            Some((prev_r, prev_m)) if *prev_r + *prev_m == r_abs => *prev_m += m,
-                            _ => all_runs.push((r_abs, m)),
+                } else {
+                    None
+                };
+                if let Some(max_copies) = reserved {
+                    // Read all disjoint sub-spans into `title[off..off+s_len]`
+                    // before mutating `held_full` so any unmapped page returns
+                    // cleanly without leaving uncommitted bytes in `held_full`.
+                    for &(s_lo, s_hi) in &sub_spans[..sub_n] {
+                        let off = s_lo - lo;
+                        let s_len = s_hi - s_lo;
+                        if !crate::host::read_into(s_lo as *const u8, &mut title[off..off + s_len]) {
+                            if max_copies > 0 {
+                                left.fetch_add(max_copies, Ordering::Relaxed);
+                            }
+                            return Ok(None);
                         }
                     }
-                    if let Some(was) = was {
-                        crate::host::upcheck::note(self.id, at + off, &was, held_slice);
+                    let mut used_copies = 0i64;
+                    for &(s_lo, s_hi) in &sub_spans[..sub_n] {
+                        let off = s_lo - lo;
+                        let s_len = s_hi - s_lo;
+                        let prev_len = all_runs.len();
+                        word_runs_and_update_into(
+                            s_lo,
+                            &title[off..off + s_len],
+                            &mut held_full[off..off + s_len],
+                            off,
+                            &mut all_runs,
+                        );
+                        for &(r_abs, m) in &all_runs[prev_len..] {
+                            total_bytes += m as u64;
+                            if !crate::host::goes_as_words(at + r_abs, m) {
+                                used_copies += 1;
+                            }
+                        }
                     }
+                    let refund = max_copies - used_copies;
+                    if refund != 0 {
+                        left.fetch_add(refund, Ordering::Relaxed);
+                    }
+                    return Ok(Some((all_runs, total_bytes)));
                 }
-                return Ok(Some((all_runs, total_bytes)));
+                thread_local! {
+                    static SCRATCH_RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                return SCRATCH_RUNS.with_borrow_mut(|runs| {
+                    for &(s_lo, s_hi) in &sub_spans[..sub_n] {
+                        let s_len = s_hi - s_lo;
+                        let off = s_lo - lo;
+                        let title_slice = &mut title[..s_len];
+                        if !crate::host::read_into(s_lo as *const u8, title_slice) {
+                            return Ok(None);
+                        }
+                        let held_slice = &mut held_full[off..off + s_len];
+                        runs.clear();
+                        word_runs_into(s_lo, title_slice, held_slice, 0, runs);
+                        if runs.is_empty() {
+                            continue;
+                        }
+                        let copies = runs
+                            .iter()
+                            .filter(|&&(r, m)| !crate::host::goes_as_words(at + off + r, m))
+                            .count() as i64;
+                        if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
+                            return Err(());
+                        }
+                        let was = upcheck_on.then(|| held_slice.to_vec());
+                        for &(r, m) in runs.iter() {
+                            held_slice[r..r + m].copy_from_slice(&title_slice[r..r + m]);
+                            total_bytes += m as u64;
+                            push_word_run(&mut all_runs, off + r, m);
+                        }
+                        if let Some(was) = was {
+                            crate::host::upcheck::note(self.id, at + off, &was, held_slice);
+                        }
+                    }
+                    Ok(Some((all_runs, total_bytes)))
+                });
             }
             // SAFETY: the caller's (`held` points directly to offset `at` inside
             // this page's `Chunk64K` snapshot for non-card copies).
@@ -4846,9 +5126,14 @@ impl Shadow {
     /// A copy at `data` of title memory `[start, start + len)`, with a card
     /// side if `card`. It is never let go: there is no buffer to release.
     pub(crate) fn unbacked(start: u64, data: *mut u8, len: u64, card: bool) -> Arc<Shadow> {
+        Self::unbacked_kind(start, data, len, card, false)
+    }
+
+    fn unbacked_kind(start: u64, data: *mut u8, len: u64, card: bool, mapped: bool) -> Arc<Shadow> {
         // SAFETY: an interface pointer nothing calls.
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
         let mut shadow = Shadow::new(none(), data, 0, start, len);
+        shadow.mapped = mapped;
         if card {
             shadow.card = Some(Card {
                 staging: CardCpu::Shared(none()),

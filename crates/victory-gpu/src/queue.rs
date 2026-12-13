@@ -1302,10 +1302,21 @@ fn show_planes(
     overlay: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
     what: Shown,
 ) {
+    show_planes_with(texture, state, overlay, what, None);
+}
+
+#[cfg(windows)]
+fn show_planes_with(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    state: u32,
+    overlay: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
+    what: Shown,
+    captured_fg: Option<crate::streamline::CapturedFg>,
+) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_placed(texture, state, overlay, what.placement, what.frame, what.video);
+    let shown = host.present_placed_with(texture, state, overlay, what.placement, what.frame, what.video, captured_fg);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
@@ -1391,6 +1402,8 @@ extern "system" fn copy_page_mappings(
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::timeline::mapping_thread();
     let _called = crate::timeline::span("the title's CopyPageMappings");
     // Keep the trace useful in a release build without logging fast calls.
     static TRACE_REMAP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {

@@ -243,3 +243,65 @@ fn real_waits_are_recorded_with_who_ended_them() {
     let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now());
     assert!(text.contains("frames in"));
 }
+
+#[test]
+fn outside_samples_never_bridge_waits_threads_or_missing_counters() {
+    let sample = |t, thread, cycles| event(Kind::Sample, "sample", thread, (t, t), 0, cycles);
+    let trace = Trace::new(vec![
+        sample(9, 1, 1), sample(10, 1, 5), sample(11, 2, 100),
+        sample(12, 1, 5), sample(13, 1, 8), sample(14, 1, 0),
+        sample(15, 1, 9), sample(16, 1, 12), sample(20, 1, 20),
+        sample(23, 1, 40), sample(24, 1, 50), sample(25, 1, 60),
+    ], &[]);
+    let gap = |thread, from, to| Part { from, to, thread, cause: OUTSIDE.into() };
+    let parts = [
+        gap(1, 10, 20),
+        Part { thread: 1, from: 20, to: 23, cause: "waiting".into() },
+        gap(1, 23, 25), gap(2, 25, 30),
+    ];
+    let result = outside_activity(&trace.events, &parts);
+    assert_eq!(result[&1], (12, 8, 4, 3));
+    assert_eq!(result[&2], (5, 0, 0, 0));
+}
+
+#[test]
+fn before_wake_counts_only_the_senders_wait_in_the_refresh_and_the_gap() {
+    let events = vec![
+        event(Kind::Sent, "submit", 1, (5, 6), 1, 1),
+        event(Kind::Sent, "submit", 2, (37, 38), 2, 2),
+        event(Kind::Sent, "submit", 3, (77, 78), 3, 3),
+        event(Kind::Wait, "sleep", 2, (12, 29), 1, 0),
+        event(Kind::Wait, "nested", 2, (23, 25), 2, 0),
+        event(Kind::Wait, "sleep", 2, (35, 48), 3, 0),
+        event(Kind::Wait, "other", 1, (10, 80), 4, 0),
+        event(Kind::Wait, "sleep", 3, (64, 82), 5, 0),
+    ];
+    let trace = Trace::new(events, &[(10, 20), (40, 60), (80, 90)]);
+    let refreshes = [(15, 24), (23, 27), (36, 70)];
+    // [22,27), [36,40) and [64,68). Neither nested nor overlapping
+    // observations can add ticks a second time.
+    assert_eq!(before_wake(&trace, &refreshes, 22, 68), Some((26, 13)));
+    assert_eq!(before_wake(&trace, &refreshes, 41, 57), Some((0, 0)));
+    assert_eq!(before_wake(&trace, &[], 11, 89), Some((40, 0)));
+    assert_eq!(before_wake(&trace, &refreshes, 5, 45), None);
+    assert_eq!(before_wake(&trace, &refreshes, 45, 95), None);
+}
+
+#[test]
+fn missing_stamps_do_not_turn_work_into_empty_queue_time() {
+    let events = vec![
+        event(Kind::Sent, "submit", 1, (5, 6), 1, 1),
+        event(Kind::Sent, "submit", 1, (27, 28), 2, 0),
+        event(Kind::Sent, "submit", 1, (50, 51), 3, 2),
+    ];
+    let trace = Trace::new(events, &[(10, 20), (55, 80)]);
+    assert_eq!(before_wake(&trace, &[], 15, 64), None);
+    assert_eq!(before_wake(&trace, &[], 33, 45), None);
+    assert_eq!(before_wake(&trace, &[], 61, 70), Some((0, 0)));
+}
+
+#[test]
+fn thread_time_keeps_the_high_word_of_a_long_session() {
+    use windows_sys::Win32::Foundation::FILETIME;
+    assert_eq!(thread_time(FILETIME { dwLowDateTime: 10_000, dwHighDateTime: 1 }), (1u64 << 32) + 10_000);
+}

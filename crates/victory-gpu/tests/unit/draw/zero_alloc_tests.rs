@@ -8,6 +8,19 @@ fn fresh_table_fits_single_cache_line_bucket() {
 }
 
 #[test]
+fn shared_table_readiness_is_local_to_each_root_slot() {
+    let mut table = FreshTable::new(22, false, true);
+    let a = ReadyReader { plan: 19, slot: 1, direct_len: 3, tested_depth: 4, ..Default::default() };
+    let b = ReadyReader { slot: 2, ..a };
+    table.note_ready(12, a, false);
+    assert_eq!(table.find_ready(12, &b), None);
+    table.note_ready(12, b, true);
+    assert_eq!(table.find_ready(12, &a), Some(false));
+    assert_eq!(table.find_ready(12, &b), Some(true));
+    assert_eq!(table.find_ready(13, &b), None);
+}
+
+#[test]
 fn ready_reader_layout_and_fresh_table_matching_and_clearing() {
     const { assert!(std::mem::size_of::<ReadyReader>() <= 24); }
 
@@ -17,6 +30,7 @@ fn ready_reader_layout_and_fresh_table_matching_and_clearing() {
         plan,
         tested_depth,
         direct_len,
+        slot: 0,
         stores,
         image_stores: false,
         depth: false,
@@ -271,6 +285,7 @@ fn draw_zero_alloc_bench() {
             plan: 0x8000usize + (i & 3),
             tested_depth: 0x5000usize,
             direct_len: 6,
+            slot: 0,
             stores: false,
             image_stores: false,
             depth: false,

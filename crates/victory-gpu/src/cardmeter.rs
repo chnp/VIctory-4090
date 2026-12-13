@@ -23,6 +23,13 @@
 //! `VICTORY_GPU_TIMING` cannot give without changing the frame); `VICTORY_CARD_METER=0` turns it off. Two
 //! queries and a resolve a list. The frame-rate line is followed by the
 //! per-kind totals ([`line`]).
+//!
+//! R18: the Streamline timer measures CPU recording. With
+//! `VICTORY_CARD_METER_DLSS=1`, bracket the input work, SR dispatch and
+//! optional interface-free copy inside their existing lists. D3D12 timestamps
+//! sample the bottom of the pipe (https://learn.microsoft.com/windows/win32/direct3d12/timing).
+//! These intervals can include stalls. They overlap the list totals and
+//! say nothing about frame generation inside the proxy swap chain.
 
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
@@ -32,7 +39,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 /// What a timed list is.
 #[repr(u8)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     /// Ours: changed bytes go up to copies in the card's memory and their
     /// pieces are hashed again (`Host::card_before`).
@@ -45,6 +52,9 @@ pub(crate) enum Kind {
     /// Inside one of those: from where a pipeline is bound to where the
     /// next one is, or the list ends ([`begin_named`]).
     Pipeline = 3,
+    DlssInputs = 4,
+    DlssSr = 5,
+    HudlessCopy = 6,
 }
 
 impl Kind {
@@ -53,8 +63,44 @@ impl Kind {
             0 => Kind::Sync,
             1 => Kind::Check,
             2 => Kind::Lists,
+            4 => Kind::DlssInputs,
+            5 => Kind::DlssSr,
+            6 => Kind::HudlessCopy,
             _ => Kind::Pipeline,
         }
+    }
+}
+
+fn dlss_on() -> bool {
+    crate::asked_for!("VICTORY_CARD_METER_DLSS")
+}
+
+/// Close even a partially recorded input pass on its early return.
+pub(crate) struct DlssSpan<'a>(&'a ID3D12GraphicsCommandList, Span);
+
+impl Drop for DlssSpan<'_> {
+    fn drop(&mut self) {
+        end(self.0, self.1);
+    }
+}
+
+#[must_use]
+pub(crate) fn dlss_span(list: &ID3D12GraphicsCommandList, kind: Kind) -> Option<DlssSpan<'_>> {
+    dlss_on().then(|| DlssSpan(list, begin(list, kind)))
+}
+
+#[derive(Default)]
+struct Samples {
+    count: u64,
+    total_us: u64,
+    max_us: u64,
+}
+
+impl Samples {
+    fn add(&mut self, us: u64) {
+        self.count += 1;
+        self.total_us += us;
+        self.max_us = self.max_us.max(us);
     }
 }
 
@@ -126,6 +172,7 @@ static READ_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Frame-end collector state (touched once per frame in [`collect`], or on
 /// [`begin_named`]/[`end_named`] only when `names_on()` is enabled).
 struct CollectState {
+    dlss: [Samples; 3],
     /// What the list of a pair mostly is ([`end_named`]), by place, until
     /// the pair is read.
     names: std::collections::HashMap<u32, String>,
@@ -248,6 +295,15 @@ pub(crate) fn line(frames: f64) -> Option<f64> {
         check_ms,
         checks as f64 / frames
     );
+    if dlss_on() {
+        let samples = with_collect(|m| std::mem::take(&mut m.dlss));
+        for (pass, s) in [Kind::DlssInputs, Kind::DlssSr, Kind::HudlessCopy].into_iter().zip(samples) {
+            if s.count > 0 {
+                tracing::info!(?pass, samples = s.count, total_us = s.total_us, max_us = s.max_us,
+                    "DLSS GPU intervals inside lists");
+            }
+        }
+    }
     Some(lists_ms + sync_ms + check_ms)
 }
 
@@ -312,6 +368,7 @@ pub(crate) fn pipelines() -> bool {
 fn with_collect<R>(f: impl FnOnce(&mut CollectState) -> R) -> R {
     let mut guard = COLLECT.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.get_or_insert_with(|| CollectState {
+        dlss: Default::default(),
         names: Default::default(),
         by_name: Default::default(),
         by_pipeline: Default::default(),
@@ -421,6 +478,9 @@ pub(crate) fn collect() {
             }
             let us = micros(begin, end, res.frequency);
             match kind {
+                Kind::DlssInputs => m.dlss[0].add(us),
+                Kind::DlssSr => m.dlss[1].add(us),
+                Kind::HudlessCopy => m.dlss[2].add(us),
                 Kind::Sync => {
                     sync_us += us;
                     syncs += 1;

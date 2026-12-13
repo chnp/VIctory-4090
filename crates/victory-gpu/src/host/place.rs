@@ -802,7 +802,10 @@ impl HostList {
                     &from.buffer,
                     D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
                     D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                    // `D3D12_BUFFER_BARRIER` forbids combining write accesses
+                    // (`UNORDERED_ACCESS | COPY_DEST`); `ACCESS_COMMON` with
+                    // `ALL_SHADING | COPY` flushes both legally.
+                    D3D12_BARRIER_ACCESS_COMMON,
                     D3D12_BARRIER_ACCESS_COPY_SOURCE,
                 ));
                 if was_used {

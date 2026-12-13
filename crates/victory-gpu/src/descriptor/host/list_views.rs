@@ -1,6 +1,12 @@
 //! Per-thread command-list descriptor staging cache (`ListViews`,
 //! `PendingTableCopies`, `FreshTableBatch`, `FreshTableSession`).
 //!
+//! R20: replacing a stale view used to strand its CPU handle(s) until
+//! the 131,072-slot heap wrapped. PendingTableCopies can still name the
+//! old slots. Recycle only after the next flush on this worker, leaving
+//! shader-visible ranges and their GPU pins entirely alone.
+//! https://learn.microsoft.com/windows/win32/direct3d12/copying-descriptors
+//!
 //! Extracted cleanly from `descriptor/host.rs` (Phase 2 of
 //! `docs/module-decomposition-plan.md`) with zero behaviour change.
 
@@ -18,9 +24,9 @@ pub(super) static LIST_VIEWS_GEN: std::sync::atomic::AtomicU64 = std::sync::atom
 pub(super) static LIST_VIEWS_TEX_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Cold-miss breakdown in [`FreshTableBatch::stage_listed_with`] when
-/// `VICTORY_PROF_REFRESH=1`: `[obj_tex, obj_buf, pl_tex, pl_buf, epoch_clears, slot_clears, cold_exact]`.
-pub(crate) static LIST_COLD_KIND: [std::sync::atomic::AtomicU64; 7] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// `VICTORY_PROF_REFRESH=1`: `[obj_tex, obj_buf, pl_tex, pl_buf, epoch_clears, slot_clears, cold_exact, recycled_slots]`.
+pub(crate) static LIST_COLD_KIND: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 /// Cold placed-buffer micro-profile when `VICTORY_PROF_REFRESH=1`:
 /// `[copy_ns, insert_ns, evict_ns, evicted_pb_total, evicted_pb_unused, pb_hot_hits]`.
 pub(crate) static PB_COLD_PROF: [std::sync::atomic::AtomicU64; 6] =
@@ -559,6 +565,8 @@ pub(super) struct ListViews {
     pub(super) free_slots_1: Vec<u32>,
     /// Recycled 2-slot (twinned) CPU descriptor indices freed by [`Self::remove`].
     pub(super) free_slots_2: Vec<u32>,
+    /// Replaced CPU descriptors, still potentially queued as copy sources.
+    replaced: Vec<(u32, bool)>,
     /// `(key, entry_idx)` pairs in `made` holding an `exact` `Arc<Shadow>`,
     /// pruned on frame change via direct `entries[idx]` indexing without hash lookups.
     pub(super) exact_keys: Vec<(u64, u32)>,
@@ -622,6 +630,7 @@ impl ListViews {
                 free_entries: Vec::new(),
                 free_slots_1: Vec::new(),
                 free_slots_2: Vec::new(),
+                replaced: Vec::new(),
                 exact_keys: Vec::new(),
                 pb_ring: std::array::from_fn(|_| Vec::new()),
                 pb_shadows: Vec::new(),
@@ -756,25 +765,35 @@ impl ListViews {
 
     #[inline]
     pub(super) fn insert(&mut self, key: u64, val: ListView) -> (u32, Option<ListView>) {
-        if let Some(&idx) = self.made.get(&key) {
-            let prev = self.entries[idx as usize].replace(val);
-            if let Some(ref old) = prev
-                && let Some(pidx) = old.pool_idx()
-            {
-                self.release_pb_shadow(pidx);
+        use std::collections::hash_map::Entry;
+        match self.made.entry(key) {
+            Entry::Occupied(entry) => {
+                let idx = *entry.get();
+                let at = val.at();
+                let prev = self.entries[idx as usize].replace(val);
+                if let Some(ref old) = prev {
+                    if old.at() != at {
+                        self.replaced.push((old.at(), old.is_twin()));
+                    }
+                    if let Some(pidx) = old.pool_idx() {
+                        self.release_pb_shadow(pidx);
+                    }
+                }
+                (idx, prev)
             }
-            return (idx, prev);
+            Entry::Vacant(entry) => {
+                let idx = if let Some(free) = self.free_entries.pop() {
+                    self.entries[free as usize] = Some(val);
+                    free
+                } else {
+                    let idx = self.entries.len() as u32;
+                    self.entries.push(Some(val));
+                    idx
+                };
+                entry.insert(idx);
+                (idx, None)
+            }
         }
-        let idx = if let Some(free) = self.free_entries.pop() {
-            self.entries[free as usize] = Some(val);
-            free
-        } else {
-            let idx = self.entries.len() as u32;
-            self.entries.push(Some(val));
-            idx
-        };
-        self.made.insert(key, idx);
-        (idx, None)
     }
 
     #[inline]
@@ -832,6 +851,7 @@ impl ListViews {
         self.free_entries.clear();
         self.free_slots_1.clear();
         self.free_slots_2.clear();
+        self.replaced.clear();
         self.exact_keys.clear();
         for b in &mut self.pb_ring {
             b.clear();
@@ -1343,6 +1363,22 @@ pub(super) fn prepare_list_views(
     } else {
         let mut flushed = false;
         if views.last_frame != frame {
+            if !views.replaced.is_empty() {
+                on_evict();
+                flushed = true;
+                let mut recycled = 0u64;
+                for (at, twin) in views.replaced.drain(..) {
+                    if twin {
+                        views.free_slots_2.push(at);
+                    } else {
+                        views.free_slots_1.push(at);
+                    }
+                    recycled += 1 + u64::from(twin);
+                }
+                if crate::watch::prof_refresh() {
+                    LIST_COLD_KIND[7].fetch_add(recycled, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             if !views.exact_keys.is_empty() {
                 // Keep exact placed-buffer entries that were hit on the previous
                 // frame (`last_used_frame + 1 >= frame`) and evict idle transient

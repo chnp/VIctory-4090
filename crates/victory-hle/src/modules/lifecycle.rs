@@ -951,6 +951,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
         constrain_then_suspend(&constrain, &suspend);
+        super::xgamesave::drain();
         finish("title suspended");
     });
     std::thread::spawn(move || {

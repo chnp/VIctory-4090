@@ -14,12 +14,12 @@ fn keep_ref_skips_clone_on_identity_and_retires_on_replacement() {
     let (buf_a, _) = h.upload_buffer(256).expect("upload buffer A");
     let (buf_b, _) = h.upload_buffer(256).expect("upload buffer B");
 
-    assert_eq!(crate::host::references(&buf_a), 1);
-    assert_eq!(crate::host::references(&buf_b), 1);
+    let base_a = crate::host::references(&buf_a);
+    let base_b = crate::host::references(&buf_b);
 
     // First bind takes one COM reference into `kept[s0]`.
     heap.keep_ref(s0, Some(&buf_a));
-    assert_eq!(crate::host::references(&buf_a), 2);
+    assert_eq!(crate::host::references(&buf_a), base_a + 1);
     assert_eq!(
         heap.kept_in(s0).as_ref().map(Interface::as_raw),
         Some(buf_a.as_raw())
@@ -32,7 +32,7 @@ fn keep_ref_skips_clone_on_identity_and_retires_on_replacement() {
     for _ in 0..16 {
         heap.keep_ref(s0, Some(&buf_a));
     }
-    assert_eq!(crate::host::references(&buf_a), 2);
+    assert_eq!(crate::host::references(&buf_a), base_a + 1);
     assert_eq!(
         heap.kept_in(s0).as_ref().map(Interface::as_raw),
         Some(buf_a.as_raw())
@@ -44,10 +44,11 @@ fn keep_ref_skips_clone_on_identity_and_retires_on_replacement() {
         heap.kept_in(s0).as_ref().map(Interface::as_raw),
         Some(buf_b.as_raw())
     );
-    assert_eq!(crate::host::references(&buf_b), 2);
-    // `buf_a` is no longer held by the slot: refcount is 1 (dropped
-    // immediately if bury_lag == 0) or 2 (local + retirement queue).
-    assert!(matches!(crate::host::references(&buf_a), 1 | 2));
+    assert_eq!(crate::host::references(&buf_b), base_b + 1);
+    // `buf_a` is no longer held by the slot: refcount is `base_a` (dropped
+    // immediately if bury_lag == 0) or `base_a + 1` (still in retirement queue).
+    let refs_a = crate::host::references(&buf_a);
+    assert!(refs_a == base_a || refs_a == base_a + 1);
     #[cfg(feature = "diagnostics")]
     {
         assert_eq!(heap.shows(s0, &buf_b), Some(true));
@@ -59,7 +60,8 @@ fn keep_ref_skips_clone_on_identity_and_retires_on_replacement() {
     assert!(heap.kept_in(s0).is_none());
     heap.keep_ref(s0, None);
     assert!(heap.kept_in(s0).is_none());
-    assert!(matches!(crate::host::references(&buf_b), 1 | 2));
+    let refs_b = crate::host::references(&buf_b);
+    assert!(refs_b == base_b || refs_b == base_b + 1);
 
     heap.release(heap.id(), s0, 1, true);
 }
@@ -159,6 +161,39 @@ fn list_views_recycles_evicted_cpu_descriptor_slots() {
     views.commit_slots(true, true);
     // Reusing freed slots must not bump `views.next`.
     assert_eq!(views.next, 3);
+}
+
+#[test]
+fn replacement_recycles_cpu_slots_only_after_pending_copies_are_flushed() {
+    let Some(mut views) = ListViews::new() else { return };
+    let epoch = (1, 1);
+    prepare_list_views(&mut views, 1, 2, epoch, || {});
+    let key = view_key([1, 30, 40]);
+    for twin in [false, true] {
+        let (slot, from_free) = views.peek_slots(twin).unwrap();
+        views.commit_slots(twin, from_free);
+        views.insert(key, ListView::new_full(
+            None, None, slot, twin, false, false, false, 1, false, 2, 0, 0, None, None, true, false,
+        ));
+    }
+    let mut flushed = 0;
+    prepare_list_views(&mut views, 2, 2, epoch, || flushed += 1);
+    assert_eq!(views.peek_slots(false), Some((3, false)));
+    assert_eq!(flushed, 0);
+    prepare_list_views(&mut views, 3, 3, epoch, || flushed += 1);
+    assert_eq!(views.peek_slots(false), Some((0, true)));
+    assert_eq!(views.peek_slots(true), Some((3, false)));
+    assert_eq!(flushed, 1);
+    assert_eq!(views.get(key).unwrap().at(), 1);
+    views.commit_slots(false, true);
+    views.insert(key, ListView::new_full(
+        None, None, 0, false, false, false, false, 2, false, 3, 0, 0, None, None, true, false,
+    ));
+    prepare_list_views(&mut views, 4, 4, epoch, || flushed += 1);
+    assert_eq!(views.peek_slots(true), Some((1, true)));
+    assert_eq!(flushed, 2);
+    prepare_list_views(&mut views, 5, 5, (2, 2), || flushed += 1);
+    assert_eq!(views.peek_slots(true), Some((0, false)));
 }
 
 #[test]

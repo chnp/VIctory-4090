@@ -2198,6 +2198,20 @@ pub(crate) fn make_waiting() {
 // Slot eviction (`VICTORY_SLOT_EVICT=1`, `crate::resource::slot_evict`): memory stack by
 // skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0), patch 06 and its base.
 
+/// dbd8590c: an indexed slot with no remaining backing pages need not
+/// pin an idle upload. The caller revalidates that fact at detach time.
+#[cfg(windows)]
+pub(crate) fn should_evict_slot_entry(
+    seen: bool,
+    blocked: bool,
+    other: bool,
+    unmapped: bool,
+    trusted: bool,
+    sampled: bool,
+) -> bool {
+    !seen && !other && (!blocked || unmapped || (trusted && !sampled))
+}
+
 /// For `crate::resource::slot_evict`: of the host textures `raws` (raw
 /// pointer to title texture), those shown only by title slots a draw makes
 /// again by itself (`HostHeap::slots_showing`), with those slots as (heap,
@@ -2217,6 +2231,7 @@ pub(crate) fn make_waiting() {
 #[allow(clippy::type_complexity)]
 pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
+    unmapped_raws: &std::collections::HashSet<usize>,
     frame: u64,
     cutoff: u64,
 ) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64, Vec<usize>) {
@@ -2262,7 +2277,14 @@ pub(crate) fn evictable_slots(
         .collect();
     let trusted = crate::sampled::evict_on();
     by_texture.retain(|raw, _| {
-        !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
+        should_evict_slot_entry(
+            seen.contains(raw),
+            blocked.contains(raw),
+            other.contains(raw),
+            unmapped_raws.contains(raw),
+            trusted,
+            sampled.contains(raw),
+        )
     });
     (
         by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect(),
@@ -2298,7 +2320,7 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> (u64
         };
         if evicted {
             drop(heaps);
-            if indexed {
+            if indexed && crate::sampled::evict_on() {
                 crate::sampled::evicted(at, index);
             }
             let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());

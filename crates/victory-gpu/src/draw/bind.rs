@@ -1219,6 +1219,7 @@ impl State {
                 plan: std::ptr::from_ref(plan) as usize,
                 tested_depth: TESTED_DEPTH.get().0,
                 direct_len: plan.direct.len() as u32,
+                slot,
                 stores: stores_on,
                 image_stores: img_stores_on,
                 depth: false,
@@ -1265,6 +1266,19 @@ impl State {
                 } else {
                     None
                 };
+                if prof && once && hit_ready.is_none() {
+                    let epoch = if use_buf_epoch { cur_w_ready_epoch } else { cur_ready_epoch };
+                    let mut probe = reader;
+                    if use_buf_epoch {
+                        probe.tested_depth = 0;
+                    }
+                    if known.epoch == epoch && known.ready_slice().iter().any(|r| {
+                        probe.slot = r.slot;
+                        r.same_reader(&probe)
+                    }) {
+                        OTHER_SLOT_HITS.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 if let Some(depth) = hit_ready {
                     if depth {
                         TESTED_DEPTH.set((reader.tested_depth, true));

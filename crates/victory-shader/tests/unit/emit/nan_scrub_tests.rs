@@ -52,7 +52,11 @@ fn packed_uint_store_program() -> NativeProgram {
         0xFA00_0000, // s_load_dwordx8 s[16:23], s[0:1], 0: 2D R32_UINT UAV
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         0x7E02_0280, // v_mov_b32 v1, 0 (y = 0)
-        0x7E10_0280, // v_mov_b32 v8, 0
+        // Runtime zero (`s2 = tgid_x = 0`) prevents compile-time constant
+        // folding of `0x8000_0000 | 0` into literal `Const::Float(-0.0)`,
+        // which NVIDIA Blackwell driver 621.47 deduplicates to `+0.0` (`RZ`)
+        // in its float constant pool while preserving runtime `-0.0` bits.
+        0x7E10_0202, // v_mov_b32 v8, s2 (tgid_x = 0 at runtime)
     ];
     for (i, &pat) in PACKED_U32_PATTERNS.iter().enumerate() {
         // v0 = x = i
@@ -90,7 +94,7 @@ fn packed_uint_store_program() -> NativeProgram {
             slot: 0,
         }],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: 2 << 1,
+            rsrc2: (2 << 1) | (1 << 7),
             threads: [1, 1, 1],
         }),
         code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
@@ -109,7 +113,11 @@ fn float_nan_store_program() -> NativeProgram {
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         0x7E00_0280, // v_mov_b32 v0, 0 (x = 0)
         0x7E02_0280, // v_mov_b32 v1, 0 (y = 0)
-        0x7E10_0280, // v_mov_b32 v8, 0.0
+        // Runtime zero (`s2 = tgid_x = 0`) prevents compile-time constant
+        // folding of `0x8000_0000 | 0` into literal `Const::Float(-0.0)`,
+        // which NVIDIA Blackwell driver 621.47 deduplicates to `+0.0` (`RZ`)
+        // in its float constant pool while preserving runtime `-0.0` bits.
+        0x7E10_0202, // v_mov_b32 v8, s2 (tgid_x = 0 at runtime).0
         // v5 = v_rcp_f32(v8) = +Inf (VOP1 op 0x2a: 0x7E00_0000 | vdst<<17 | op<<9 | src0)
         0x7E00_0000 | (5 << 17) | (0x2A << 9) | (256 + 8),
         // v4 = v_mul_f32(v8, v5) = 0.0 * +Inf = NaN (VOP2 op 0x05)
@@ -147,7 +155,7 @@ fn float_nan_store_program() -> NativeProgram {
             slot: 0,
         }],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: 2 << 1,
+            rsrc2: (2 << 1) | (1 << 7),
             threads: [1, 1, 1],
         }),
         code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
@@ -253,7 +261,7 @@ fn phi_merged_packed_uint_image_store_preserves_bits_under_nan_scrub() {
             slot: 0,
         }],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: 2 << 1,
+            rsrc2: (2 << 1) | (1 << 7),
             threads: [1, 1, 1],
         }),
         code: words.into_iter().flat_map(u32::to_le_bytes).collect(),

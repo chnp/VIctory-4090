@@ -464,6 +464,11 @@ fn single_pass_ask_once_caches_mixed_clustered_lone_and_unwatched_ranges() {
         VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
     } as usize;
     assert!(a != 0 && b != 0 && unwatched != 0);
+    // Windows may reuse a test's former view. Mirror the allocation
+    // notifications that xmem sends before the first watch in production.
+    title_memory_allocated(a, 4 * PAGE);
+    title_memory_allocated(b, 2 * PAGE);
+    title_memory_allocated(unwatched, 2 * PAGE);
     let _ = writes(a, a + 4 * PAGE, false).expect("watched a");
     let _ = writes(b, b + 2 * PAGE, false).expect("watched b");
     unsafe {
@@ -485,6 +490,10 @@ fn single_pass_ask_once_caches_mixed_clustered_lone_and_unwatched_ranges() {
     assert!(asked(unwatched, unwatched + 2 * PAGE).is_none());
     ask_once_end();
     assert!(!is_kept());
+    for at in [unwatched, b, a] {
+        title_memory_freed(at, 0);
+    }
+    // SAFETY: the three private reservations above, each released once.
     unsafe {
         VirtualFree(unwatched as *mut _, 0, MEM_RELEASE);
         VirtualFree(b as *mut _, 0, MEM_RELEASE);
@@ -1926,4 +1935,24 @@ fn scoped_hot_diff_rests_only_for_diff_eligible_and_vetoes_on_non_diff_overlap()
     clear_diff_blocks(block, block + 1);
     assert!(!block_hot_diff_eligible(block));
     assert!(alias_views_non_diff_free(&[start]));
+}
+
+#[test]
+fn a_release_forgets_interior_watch_and_diff_flags_even_when_the_base_was_never_watched() {
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, MEM_RELEASE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+    let _one = one_view_test();
+    // SAFETY: private reservation used solely as an address range in this test.
+    let ptr = unsafe { VirtualAlloc(std::ptr::null(), 4 * BLOCK, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!ptr.is_null());
+    let base = ptr as usize;
+    let block = base / BLOCK + 2;
+    WATCHED_BLOCKS.set_range(block, block + 1);
+    note_shadow_diff_guarded(block * BLOCK, (block + 1) * BLOCK, true);
+    title_memory_freed(base, 0);
+    let stale = WATCHED_BLOCKS.any(block, block + 1) || DIFF_ELIGIBLE_BLOCKS.any(block, block + 1);
+    WATCHED_BLOCKS.clear_all(block, block + 1);
+    clear_diff_blocks(block, block + 1);
+    // SAFETY: release the reservation above at its original base.
+    assert_ne!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0);
+    assert!(!stale);
 }

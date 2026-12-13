@@ -25,9 +25,25 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Bytes of a block; pieces of more than half of one are not pooled (with
-/// blocks made ahead, [`ahead`]: of more than one).
+/// Bytes of a staging/upload block; pieces of more than half of one are not pooled.
 const BLOCK: u64 = 64 << 20;
+/// Bytes of a `SHARED` L0 CPU-buffer pool block (`16 MiB` fits `4 × BUFFER_MOST`
+/// (`4 MiB`) while cutting L0 system-RAM commit amplification 4× vs `64 MiB` on
+/// PC spill).
+const SHARED_BLOCK: u64 = 16 << 20;
+/// Bytes of a large (`> 512 KiB`, 64 KiB-aligned) streamed-texture block
+/// (`16 MiB` holds `2..16` multi-MB mip textures with zero `64–512 KiB`
+/// survivor/mip-churn contamination).
+const TEX_BLOCK: u64 = 16 << 20;
+/// Upper byte bound (`512 KiB`) for the medium 64 KiB-aligned texture pool
+/// (`MED_TEXTURES`), isolating `64–512 KiB` decals/detail maps and `held_only()`
+/// partial-mip churn from `1–8 MiB` world textures.
+const MED_TEX_MAX: u64 = 512 << 10;
+/// Bytes of a medium (`<= 512 KiB`, 64 KiB-aligned) streamed-texture block.
+const MED_TEX_BLOCK: u64 = 8 << 20;
+/// Bytes of a small (4 KiB-aligned, `<= 64 KiB`) streamed-texture block (`4 MiB`
+/// halves per-survivor pinning amplification vs `8 MiB` on the 88% small class).
+const SMALL_TEX_BLOCK: u64 = 4 << 20;
 /// Device-local UAV buffer pool block size (16 MiB) and max pooled item size (4 MiB).
 const BUF_BLOCK: u64 = 16 << 20;
 const BUF_MAX_ITEM: u64 = 4 << 20;
@@ -37,6 +53,15 @@ const BUF_SPARE_KEPT: usize = 1;
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
 const SPARE_KEPT: usize = 64;
+/// Default Green-zone cap on empty 16 MiB blocks kept in `TEXTURES` (96 MiB)
+/// when `VICTORY_SPARE_BLOCKS` is unset.
+const TEXTURE_SPARE_CAP: usize = 6;
+/// Default Green-zone cap on empty 8 MiB blocks kept in `MED_TEXTURES` (32 MiB)
+/// when `VICTORY_SPARE_BLOCKS` is unset.
+const MED_SPARE_CAP: usize = 4;
+/// Default Green-zone cap on empty 4 MiB blocks kept in `SMALL` (24 MiB)
+/// when `VICTORY_SPARE_BLOCKS` is unset.
+const SMALL_SPARE_CAP: usize = 6;
 /// The same of blocks of staging buffers, which are the PC's memory. Keep
 /// this cache to 128 MiB of host RAM while idle;
 /// host-memory pressure reduces it further to one block or none.
@@ -55,49 +80,78 @@ static LOCAL_UAV_SPARES: AtomicUsize = AtomicUsize::new(BUF_SPARE_KEPT);
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
+    let zone = crate::host::vram_zone(memory);
     let limit = if host_low { SPARE } else { spares(memory, !pressure) };
     // Scale empty texture blocks with VRAM budget (12 blocks = 768 MiB on 24 GiB
     // instead of keeping 64 empty blocks = 4 GiB of VRAM + Windows commit across
     // save reloads) unless `VICTORY_SPARE_BLOCKS` was explicitly set.
     let explicit_spare = std::env::var_os("VICTORY_SPARE_BLOCKS").is_some();
-    let texture_limit = if explicit_spare {
-        limit
-    } else {
-        texture_spares(memory, limit, Some(ahead()))
+    let critical = crate::residency::critical_commit();
+    let texture_limit = {
+        let base = if explicit_spare {
+            limit
+        } else {
+            texture_spares(memory, limit, Some(ahead()))
+        };
+        if !critical && zone == crate::host::VramZone::Yellow {
+            base.max(1)
+        } else {
+            base
+        }
     };
     SPARES.store(texture_limit, Ordering::Relaxed);
-    let critical = crate::residency::critical_commit();
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
-    let local_uav_limit = if pressure || host_low || critical { 0 } else { BUF_SPARE_KEPT };
+    let (local_uav_limit, local_uav_cap) = local_uav_budget(memory, critical);
     LOCAL_UAV_SPARES.store(local_uav_limit, Ordering::Relaxed);
-    let local_uav_cap = if pressure || host_low || critical {
-        0u64
-    } else if limit >= SPARE_KEPT {
-        128 << 20
-    } else {
-        32 << 20
-    };
     crate::host::trim_spare_local_uavs_to(local_uav_cap);
     let tick = now();
+    trim_upload_recycle(
+        tick,
+        upload_recycle_cap(crate::residency::physical_free(), host_low, critical),
+    );
+    let (drop_bytes, max_drop, min_idle_ms) = if critical || zone == crate::host::VramZone::Red {
+        (128u64 << 20, 4usize, 2_000u64)
+    } else {
+        (64u64 << 20, 2usize, 10_000u64)
+    };
     // A full pool can become idle while another subsystem needs the VRAM.
-    // A busy allocator observes the new limit on its next allocation or tick.
-    for textures in [&TEXTURES, &SMALL] {
-        if let Ok(mut pool) = textures.try_lock() {
-            pool.reclaim(tick, texture_limit, true);
-        }
+    // Rate-limit block destruction by bytes (`64 MiB/sweep` Green, `128 MiB/sweep`
+    // Red/critical) so smaller `8 MiB`/`4 MiB` blocks drain at the same byte rate
+    // without causing synchronous `CreateHeap`/WDDM storms.
+    let med_limit = if explicit_spare {
+        texture_limit
+    } else {
+        texture_limit.min(MED_SPARE_CAP)
+    };
+    let small_limit = if explicit_spare {
+        texture_limit
+    } else {
+        texture_limit.min(SMALL_SPARE_CAP)
+    };
+    let tex_drop = (drop_bytes / TEX_BLOCK).max(max_drop as u64) as usize;
+    let med_drop = (drop_bytes / MED_TEX_BLOCK).max(max_drop as u64) as usize;
+    let small_drop = (drop_bytes / SMALL_TEX_BLOCK).max(max_drop as u64) as usize;
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.reclaim_paced(tick, texture_limit, true, tex_drop, min_idle_ms);
+    }
+    if let Ok(mut pool) = MED_TEXTURES.try_lock() {
+        pool.reclaim_paced(tick, med_limit, true, med_drop, min_idle_ms);
+    }
+    if let Ok(mut pool) = SMALL.try_lock() {
+        pool.reclaim_paced(tick, small_limit, true, small_drop, min_idle_ms);
     }
     refresh_hud_texture_stats();
     if let Ok(mut pool) = LOCAL_UAVS.try_lock() {
-        pool.reclaim(tick, local_uav_limit, true);
+        pool.reclaim_paced(tick, local_uav_limit, true, max_drop, min_idle_ms);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        pool.reclaim(tick, staging_limit, true);
+        pool.reclaim_paced(tick, staging_limit, true, max_drop, min_idle_ms);
     }
     for buffers in [&UPLOADS, &SHARED] {
         if let Ok(mut pool) = buffers.try_lock() {
-            pool.reclaim(tick, buffers_limit, true);
+            pool.reclaim_paced(tick, buffers_limit, true, max_drop, min_idle_ms);
         }
     }
     if stats_on() {
@@ -111,11 +165,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {
     match (memory, ripe_ahead) {
         (Some([budget, ..]), Some(ripe_ahead)) => {
-            // Ripe::now and Pool::rested share SPARES. Keep the ripe target and the
-            // staging ceiling; the upload and shared buffer ceilings are lower still.
+            // Ripe::now and Pool::rested share SPARES. Cap default Green-zone
+            // empty blocks to `TEXTURE_SPARE_CAP` (96 MiB) while still
+            // honoring explicit `VICTORY_RIPE_BLOCKS` (`ripe_ahead`).
+            let cap = (TEXTURE_SPARE_CAP as u64).max(ripe_ahead as u64);
             let scaled = (budget / 32 / BLOCK)
                 .max(ripe_ahead as u64)
                 .max(STAGING_KEPT as u64)
+                .min(cap)
                 .min(SPARE_KEPT as u64);
             limit.min(scaled as usize)
         }
@@ -135,9 +192,67 @@ fn host_spares(texture_limit: usize, pressure: bool, host_low: bool, critical: b
     }
 }
 
+/// Whether VRAM is in the `Green` pressure zone with comfortable headroom
+/// for keeping device-local spare heaps and UAV buffers warm.
+#[cfg_attr(not(test), allow(dead_code))]
+fn vram_has_room(memory: Option<[u64; 4]>) -> bool {
+    match memory {
+        Some([budget, used, ..]) if budget > 0 => {
+            crate::host::vram_zone_step(crate::host::VramZone::Green, budget, used)
+                == crate::host::VramZone::Green
+        }
+        _ => false,
+    }
+}
+
+/// Idle-block count and spare-buffer byte cap for VRAM-resident `DEFAULT`-heap
+/// UAV pools. Uses unified [`crate::host::VramZone`] so `Yellow` keeps `>= 1`
+/// warm spare block (preventing `CreateHeap` WDDM stalls) while `Red`/critical
+/// releases to `0`.
+fn local_uav_budget(memory: Option<[u64; 4]>, critical: bool) -> (usize, u64) {
+    if critical {
+        return (0, 0);
+    }
+    let Some([budget, used, ..]) = memory else {
+        return (0, 32 << 20);
+    };
+    if budget == 0 {
+        return (0, 32 << 20);
+    }
+    match crate::host::vram_zone_step(crate::host::current_vram_zone(), budget, used) {
+        crate::host::VramZone::Green => (BUF_SPARE_KEPT, 32 << 20),
+        crate::host::VramZone::Yellow => (1, 32 << 20),
+        crate::host::VramZone::Red => (0, 16 << 20),
+    }
+}
+
+/// Minimum available physical RAM (`2 GiB`) required to keep the `8 MiB`
+/// persistently-mapped upload recycle cache warm; below this, trim to `0` so
+/// 32 GiB hosts never push Windows into standby-list / page-file stalls.
+const UPLOAD_RECYCLE_MIN_PHYS_FREE: u64 = 2 << 30;
+
+/// Byte cap for the persistently-mapped recycled upload buffer cache (`8 MiB`
+/// when `avail_phys >= 2 GiB` and `!host_low && !critical`, else `0`).
+fn upload_recycle_cap(physical_free: u64, host_low: bool, critical: bool) -> u64 {
+    if host_low
+        || critical
+        || (physical_free > 0 && physical_free < UPLOAD_RECYCLE_MIN_PHYS_FREE)
+    {
+        0
+    } else {
+        UPLOAD_RECYCLE_CAP
+    }
+}
+
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => spare_kept(),
+        Some([budget, used, ..]) if keep && budget > 0 => {
+            match crate::host::vram_zone_step(crate::host::current_vram_zone(), budget, used) {
+                crate::host::VramZone::Green => spare_kept(),
+                crate::host::VramZone::Yellow => SPARE,
+                crate::host::VramZone::Red => 0,
+            }
+        }
         _ => SPARE,
     }
 }
@@ -251,11 +366,19 @@ impl Ranges {
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+    fn fit(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
-        })?;
+        })
+    }
+
+    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        let range = self.fit(len, align)?;
+        Some(self.cut_range(len, range))
+    }
+
+    fn cut_range(&mut self, len: u64, (start, size, at): (u64, u64, u64)) -> u64 {
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -263,7 +386,7 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
-        Some(at)
+        at
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -305,6 +428,8 @@ struct Block<B> {
     since: u64,
     /// Bytes of its pieces taken and not free again (resting ones count).
     held: u64,
+    /// Timestamp (ms) when this block became completely empty (`0` while held).
+    empty_since: u64,
 }
 
 struct Pool<B> {
@@ -327,6 +452,7 @@ struct Pool<B> {
 }
 
 impl<B: Clone> Pool<B> {
+    #[cfg(test)]
     const fn new(most: usize) -> Pool<B> {
         Self::with_budget(most, &SPARES)
     }
@@ -392,30 +518,39 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let mut found = None;
-        // The fullest block with room first.
-        let mut order: Vec<usize> = (0..self.blocks.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
-        for i in order {
-            if let Some(block) = self.blocks[i].as_mut()
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        let Some((i, range)) = self.best_fit(len, align, ripe) else { return Some(None) };
+        let block = self.blocks[i].as_mut()?;
+        let start = block.free.cut_range(len, range);
+        block.empty_since = 0;
+        self.free_bytes -= len;
+        Some(Some((i, start)))
+    }
+
+    // Smaller streaming heaps put more blocks under this lock. Keep the
+    // old stable order (fullest ripe, else oldest, ties by slot) without
+    // allocating or sorting an index vector for every 4 KiB placement.
+    fn best_fit(&self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, (u64, u64, u64))> {
+        let mut best = None;
+        let mut rank = None;
+        for (i, entry) in self.blocks.iter().enumerate() {
+            let Some(block) = entry else { continue };
+            if self.block_size - block.held < len {
+                continue;
+            }
+            let ready = ripe.is(block);
+            let key = (!ready, if ready { u64::MAX - block.held } else { block.made });
+            if rank.is_some_and(|old| old <= key) {
+                continue;
+            }
+            if let Some(range) = block.free.fit(len, align) {
+                best = Some((i, range));
+                rank = Some(key);
+                if ready && self.block_size - block.held == len {
+                    break;
+                }
             }
         }
-        if found.is_none() && ripe.ahead > 0 {
-            // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
-            unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
-        }
-        if found.is_some() {
-            self.free_bytes -= len;
-        }
-        Some(found)
+        best
     }
 
     /// Whether a block may be made now: a failed 64 MiB block must not
@@ -432,7 +567,9 @@ impl<B: Clone> Pool<B> {
     /// Adds a block just made and cuts the piece from it.
     fn add_and_cut(&mut self, memory: B, made: u64, len: u64, align: u64) -> Option<(usize, u64)> {
         let i = self.add(memory, made);
-        let start = self.blocks[i].as_mut()?.free.take(len, align)?;
+        let block = self.blocks[i].as_mut()?;
+        let start = block.free.take(len, align)?;
+        block.empty_since = 0;
         self.free_bytes -= len;
         Some((i, start))
     }
@@ -469,7 +606,16 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.block_size), used_to: 0, made, since: crate::host::now_ms(), held: 0 });
+        let now_ts = crate::host::now_ms();
+        self.blocks[i] = Some(Block {
+            memory,
+            free: Ranges::new(self.block_size),
+            used_to: 0,
+            made,
+            since: now_ts,
+            held: 0,
+            empty_since: now_ts.max(1),
+        });
         self.free_bytes += self.block_size;
         i
     }
@@ -485,6 +631,13 @@ impl<B: Clone> Pool<B> {
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        self.reclaim_paced(now, limit, sweep, usize::MAX, 0);
+    }
+
+    /// Reclaims rested pieces and drops excess empty blocks, rate-limited by
+    /// `max_drop` blocks per call and requiring each dropped block to have been
+    /// continuously empty for at least `min_idle_ms`.
+    fn reclaim_paced(&mut self, now: u64, limit: usize, sweep: bool, max_drop: usize, min_idle_ms: u64) {
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -494,7 +647,12 @@ impl<B: Clone> Pool<B> {
                 block.free.give(piece.start, piece.len);
                 self.free_bytes += piece.len;
                 block.held = block.held.saturating_sub(piece.len);
-                any |= block.free.whole(self.block_size);
+                if block.free.whole(self.block_size) {
+                    if block.empty_since == 0 {
+                        block.empty_since = now.max(1);
+                    }
+                    any = true;
+                }
             }
         }
         // (Without a piece given back too, once there is less room.)
@@ -502,14 +660,24 @@ impl<B: Clone> Pool<B> {
         let previous = std::mem::replace(&mut self.spare, most);
         if sweep || any || most < previous {
             let mut spare = 0;
-            for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(self.block_size)) {
+            let mut dropped = 0;
+            for slot in &mut self.blocks {
+                if let Some(b) = slot.as_mut()
+                    && b.free.whole(self.block_size)
+                {
+                    if b.empty_since == 0 {
+                        b.empty_since = now.max(1);
+                    }
                     spare += 1;
-                    if spare > most {
-                        *block = None;
+                    if spare > most
+                        && dropped < max_drop
+                        && (min_idle_ms == 0 || now.saturating_sub(b.empty_since) >= min_idle_ms)
+                    {
+                        *slot = None;
                         self.free_bytes -= self.block_size;
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(self.block_size, Ordering::Relaxed);
+                        dropped += 1;
                     }
                 }
             }
@@ -550,7 +718,7 @@ impl<B: Clone> Pool<B> {
     fn fullness(&self) -> [u64; 4] {
         let mut n = [0u64; 4];
         for block in self.blocks.iter().flatten() {
-            n[((block.held * 4 / BLOCK) as usize).min(3)] += 1;
+            n[((block.held * 4 / self.block_size) as usize).min(3)] += 1;
         }
         n
     }
@@ -582,28 +750,36 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::with_budget_and_block(SPARE_KEPT, &SPARES, TEX_BLOCK));
+/// Dedicated 8 MiB blocks for medium (`<= 512 KiB`, 64 KiB-aligned) textures
+/// so small decals and `held_only()` partial-mip churn never pin `16 MiB`
+/// multi-MB world-texture blocks.
+static MED_TEXTURES: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::with_budget_and_block(SPARE_KEPT, &SPARES, MED_TEX_BLOCK));
 /// Blocks of their own for the textures placed at multiples of 4 KiB
 /// ([`small_placement`], [`small_apart`]).
-static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static SMALL: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::with_budget_and_block(SPARE_KEPT, &SPARES, SMALL_TEX_BLOCK));
 
-/// Whether the textures placed at multiples of 4 KiB are cut from blocks of
-/// their own, never beside a texture of 64 KiB multiples
-/// (`VICTORY_POOL_SMALL_APART=0`: from the same blocks, as before).
-///
-/// Run f-ps1 (`VICTORY_POOL_SMALL=1`, the same blocks): the house's walls
-/// black from their first frame, every time, and no line in the log. A probe
-/// on the card (RTX 4070 Ti SUPER) placed ten kinds of the title's small
-/// textures side by side at 4 KiB, eight of a kind and one of each, and all
-/// The pool a texture of `alignment` is cut from, and whether it is the
-/// one of small textures.
-fn pool_for(alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, bool) {
-    let small = apart && alignment < 64 << 10;
-    (if small { &SMALL } else { &TEXTURES }, small)
+/// Mixing 4 KiB and 64 KiB placements gave black walls in f-ps1.
+/// Keep the small-alignment class separate. Within the 64 KiB class,
+/// isolate short-lived partial mip chains from large textures so the
+/// former cannot pin a 16 MiB block (VIctory-4090 dbd8590c).
+fn texture_pool_for(size: u64, alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, u64) {
+    if apart && alignment < (64 << 10) {
+        (&SMALL, SMALL_TEX_BLOCK)
+    } else if size <= MED_TEX_MAX {
+        (&MED_TEXTURES, MED_TEX_BLOCK)
+    } else {
+        (&TEXTURES, TEX_BLOCK)
+    }
 }
+
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES));
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
-static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
+static SHARED: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::with_budget_and_block(BUFFERS_KEPT, &BUFFER_SPARES, SHARED_BLOCK));
 /// 16 MiB device-local buffer heaps for internal UAV scratch / hash / budget buffers.
 static LOCAL_UAVS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget_and_block(BUF_SPARE_KEPT, &LOCAL_UAV_SPARES, BUF_BLOCK));
 
@@ -765,17 +941,17 @@ fn take_from_with_growth<B: Clone + 'static>(
 
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
-/// Cached `(total_heap_bytes, free_bytes)` across `&TEXTURES` + `&SMALL`,
-/// refreshed once per second in [`room`] so HUD sampling takes zero locks.
+/// Cached `(total_heap_bytes, free_bytes)` across `&TEXTURES` + `&MED_TEXTURES`
+/// + `&SMALL`, refreshed once per second in [`room`] so HUD sampling takes zero locks.
 static HUD_TEX_POOL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn refresh_hud_texture_stats() {
     let mut total = 0u64;
     let mut free = 0u64;
-    for p in [&TEXTURES, &SMALL] {
+    for p in [&TEXTURES, &MED_TEXTURES, &SMALL] {
         if let Ok(guard) = p.try_lock() {
             let count = guard.blocks.iter().flatten().count() as u64;
-            total = total.saturating_add(count * BLOCK);
+            total = total.saturating_add(count * guard.block_size);
             free = free.saturating_add(guard.free_bytes);
         }
     }
@@ -797,37 +973,42 @@ pub(crate) fn hud_texture_bytes() -> (u64, u64, u64) {
 /// Free bytes available for placement in existing texture blocks.
 /// Returned pieces begin contributing when reclaim makes their ranges reusable.
 pub(crate) fn texture_room() -> u64 {
-    lock(&TEXTURES).free_bytes + lock(&SMALL).free_bytes
+    lock(&TEXTURES).free_bytes + lock(&MED_TEXTURES).free_bytes + lock(&SMALL).free_bytes
 }
 
-/// The widest free range of the texture blocks now (both pools): a texture no
+/// The widest free range of the texture blocks now (all 3 tiers): a texture no
 /// wider is placed without a new block. Unlike [`texture_room`], pieces that
 /// rest are not in it, nor is free space split into ranges too small to use.
 pub(crate) fn texture_widest_free() -> u64 {
     let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
-    widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
+    widest(&lock(&TEXTURES))
+        .max(widest(&lock(&MED_TEXTURES)))
+        .max(widest(&lock(&SMALL)))
 }
 
-/// Sample the standard and small texture pools separately under their own locks.
+/// Sample the large, medium, and small texture pools separately under their own locks.
 /// A returned piece stays in its heap while resting. Free ranges can be fragmented.
 /// These are logical heap bytes, independent of driver residency and process commit.
 pub(crate) fn report_texture_owners() {
     let normal = lock(&TEXTURES).census();
+    let med = lock(&MED_TEXTURES).census();
     let small = lock(&SMALL).census();
-    let blocks = normal.blocks + small.blocks;
-    let heap_bytes = blocks * BLOCK;
-    let free_bytes = normal.free + small.free;
-    let resting_bytes = normal.resting + small.resting;
+    let blocks = normal.blocks + med.blocks + small.blocks;
+    let heap_bytes = normal.blocks * TEX_BLOCK + med.blocks * MED_TEX_BLOCK + small.blocks * SMALL_TEX_BLOCK;
+    let free_bytes = normal.free + med.free + small.free;
+    let resting_bytes = normal.resting + med.resting + small.resting;
     tracing::info!(blocks, heap_bytes, occupied_bytes = heap_bytes - free_bytes - resting_bytes,
-        free_bytes, resting_bytes, largest_free_bytes = normal.largest.max(small.largest),
-        empty_blocks = normal.empty + small.empty, "texture heap ownership");
+        free_bytes, resting_bytes, largest_free_bytes = normal.largest.max(med.largest).max(small.largest),
+        empty_blocks = normal.empty + med.empty + small.empty, "texture heap ownership");
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 2] {
     [
-        (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * (BLOCK >> 20),
+        (lock(&TEXTURES).blocks() as u64 * (TEX_BLOCK >> 20))
+            + (lock(&MED_TEXTURES).blocks() as u64 * (MED_TEX_BLOCK >> 20))
+            + (lock(&SMALL).blocks() as u64 * (SMALL_TEX_BLOCK >> 20)),
         lock(&STAGING).blocks() as u64 * (BLOCK >> 20),
     ]
 }
@@ -900,7 +1081,7 @@ fn stats() {
          1 MiB ({} MB), {} to 4 MiB ({} MB), {} larger ({} MB); {} of them could lie at multiples of 4 KiB and would hold {} MB where \
          they hold {} MB",
         c.blocks,
-        mb(c.blocks * BLOCK),
+        mb(c.blocks * TEX_BLOCK),
         mb(HELD.load(Ordering::Relaxed)),
         live.iter().map(|l| l[0]).sum::<u64>(),
         mb(c.free),
@@ -1022,7 +1203,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            if std::ptr::eq(gone.to, &TEXTURES) || std::ptr::eq(gone.to, &SMALL) {
+            if std::ptr::eq(gone.to, &TEXTURES)
+                || std::ptr::eq(gone.to, &MED_TEXTURES)
+                || std::ptr::eq(gone.to, &SMALL)
+            {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
                 counted(gone.piece, gone.small, false);
             }
@@ -1364,11 +1548,11 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    let (pool, _) = pool_for(info.Alignment.max(1), true);
+    let (pool, block_bytes) = texture_pool_for(info.SizeInBytes, info.Alignment.max(1), true);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: block_bytes,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
@@ -1402,7 +1586,7 @@ pub(crate) unsafe fn texture(
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&heap, &made, piece.start, block_bytes);
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
@@ -1485,6 +1669,152 @@ pub(crate) enum CpuBuffer {
 
 /// Buffers cut from blocks since the start, by kind (upload, shared).
 pub(crate) static CUT_BUFFERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Upload buffers satisfied from the persistently-mapped recycle cache without
+/// calling `CreatePlacedResource` or `ID3D12Resource::Map` (`DxgkLock2`).
+static RECYCLED_UPLOAD_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum bucket size for recycled upload buffers (64 KiB placement alignment).
+const RECYCLE_MIN: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+/// Power-of-two buckets from `64 KiB` (`2^16`) through `4 MiB` (`2^22` = `BUFFER_MOST`).
+const RECYCLE_BUCKETS: usize = 7;
+/// Maximum bytes kept in the persistently-mapped upload recycle cache (`8 MiB`)
+/// when `avail_phys >= 2 GiB` and host memory is not low or critical.
+const UPLOAD_RECYCLE_CAP: u64 = 8 << 20;
+/// Milliseconds an unheld recycled upload buffer stays warm before `room()` drops it.
+const UPLOAD_RECYCLE_IDLE_MS: u64 = 30_000;
+
+/// Whether `cpu_buffer(CpuBuffer::Upload, ..)` recycles persistently-mapped
+/// placed buffers (`VICTORY_POOL_RECYCLE`, on unless `0`). Bypassed if legacy
+/// `VICTORY_BUFFER_POOL=1` (`host::recycle`) is explicitly enabled so the two
+/// refcount-based caches never contend over the same COM refcount.
+fn upload_recycle_on() -> bool {
+    static LEGACY_RECYCLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let legacy = *LEGACY_RECYCLE.get_or_init(|| std::env::var_os("VICTORY_BUFFER_POOL").is_some_and(|v| v == "1"));
+    crate::toggled!("VICTORY_POOL_RECYCLE") && !legacy
+}
+
+/// Power-of-two bucket `(index, capacity_bytes)` for a recycled upload buffer,
+/// or `None` when `size > BUFFER_MOST`.
+fn recycle_bucket(size: u64) -> Option<(usize, u64)> {
+    if size > BUFFER_MOST {
+        return None;
+    }
+    let cap = size.max(RECYCLE_MIN).next_power_of_two();
+    let idx = (cap.trailing_zeros() - RECYCLE_MIN.trailing_zeros()) as usize;
+    (idx < RECYCLE_BUCKETS).then_some((idx, cap))
+}
+
+struct RecycledUpload {
+    buffer: ID3D12Resource,
+    data: usize,
+    cap: u64,
+    device: usize,
+    /// Timestamp when the cache was first observed as the sole owner (0 while held).
+    unheld_since: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded; `data` is the persistent CPU mapping address.
+unsafe impl Send for RecycledUpload {}
+
+struct UploadRecycle {
+    buckets: [Vec<RecycledUpload>; RECYCLE_BUCKETS],
+    bytes: u64,
+    cap_bytes: u64,
+}
+
+static UPLOAD_RECYCLE: Mutex<UploadRecycle> = Mutex::new(UploadRecycle {
+    buckets: [const { Vec::new() }; RECYCLE_BUCKETS],
+    bytes: 0,
+    cap_bytes: UPLOAD_RECYCLE_CAP,
+});
+
+/// Reuses a persistently-mapped placed upload buffer whose only remaining COM
+/// reference belongs to the cache (meaning every caller and GPU command list
+/// has finished with it and dropped its reference), zeroing `size` bytes
+/// outside the lock before returning.
+fn take_recycled_upload(device: &ID3D12Device, bucket_idx: usize, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let dev = device.as_raw() as usize;
+    let found = {
+        let mut cache = lock(&UPLOAD_RECYCLE);
+        let bucket = &mut cache.buckets[bucket_idx];
+        let mut hit = None;
+        for entry in bucket.iter_mut() {
+            if entry.device == dev && crate::host::references(&entry.buffer) == 1 {
+                entry.unheld_since = 0;
+                hit = Some((entry.buffer.clone(), entry.data as *mut u8));
+                break;
+            }
+        }
+        hit
+    };
+    if let Some((buf, ptr)) = found {
+        if size > 0 {
+            // SAFETY: exclusive caller ownership (refcount transitioned 1 -> 2
+            // under lock), and `entry.cap >= size`.
+            unsafe { std::ptr::write_bytes(ptr, 0, size as usize) };
+        }
+        RECYCLED_UPLOAD_HITS.fetch_add(1, Ordering::Relaxed);
+        return Some((buf, ptr));
+    }
+    None
+}
+
+/// Retains a freshly placed & persistently mapped upload buffer in the recycle
+/// cache if within the active byte cap.
+fn keep_recycled_upload(device: &ID3D12Device, bucket_idx: usize, cap: u64, buffer: &ID3D12Resource, data: *mut u8) {
+    let mut cache = lock(&UPLOAD_RECYCLE);
+    if cache.bytes.saturating_add(cap) > cache.cap_bytes {
+        return;
+    }
+    cache.bytes += cap;
+    cache.buckets[bucket_idx].push(RecycledUpload {
+        buffer: buffer.clone(),
+        data: data as usize,
+        cap,
+        device: device.as_raw() as usize,
+        unheld_since: 0,
+    });
+}
+
+/// Drops idle or over-cap entries from the persistently-mapped upload recycle
+/// cache. Dropping a cache entry releases its COM reference so its underlying
+/// `Piece` returns to `UPLOADS` via `Reclaim` once any live caller drops it.
+fn trim_upload_recycle(now_ms: u64, cap_bytes: u64) {
+    let mut cache = lock(&UPLOAD_RECYCLE);
+    cache.cap_bytes = cap_bytes;
+    if cap_bytes == 0 {
+        for bucket in &mut cache.buckets {
+            bucket.clear();
+        }
+        cache.bytes = 0;
+        return;
+    }
+    let total_bytes = cache.bytes;
+    let mut removed = 0u64;
+    for bucket in &mut cache.buckets {
+        let mut i = 0;
+        while i < bucket.len() {
+            let entry = &mut bucket[i];
+            if crate::host::references(&entry.buffer) > 1 {
+                entry.unheld_since = 0;
+                i += 1;
+                continue;
+            }
+            if entry.unheld_since == 0 {
+                entry.unheld_since = now_ms.max(1);
+                i += 1;
+            } else if now_ms.saturating_sub(entry.unheld_since) >= UPLOAD_RECYCLE_IDLE_MS
+                || total_bytes.saturating_sub(removed) > cap_bytes
+            {
+                let dropped = bucket.swap_remove(i);
+                removed += dropped.cap;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    cache.bytes = total_bytes.saturating_sub(removed);
+}
 
 /// A buffer of `size` bytes in a block of `kind`, mapped, all zeros: what
 /// `Host::upload_buffer` or `Host::shared_buffer_now` would have made.
@@ -1495,7 +1825,23 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         return None;
     }
     const ALIGN: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
-    let len = buffer_piece(size)?;
+    // Only `CpuBuffer::Upload` uses the persistently-mapped recycle cache:
+    // `CpuBuffer::Shared` backs `Shadow` buffers whose `let_go_idle` eviction
+    // checks `host::references(&s.buffer) == 1` and `Shadow::width()` reads
+    // `GetDesc().Width` directly.
+    let recycle_slot = if kind == CpuBuffer::Upload && upload_recycle_on() {
+        let (idx, cap) = recycle_bucket(size)?;
+        if let Some(hit) = take_recycled_upload(device, idx, size) {
+            return Some(hit);
+        }
+        Some((idx, cap))
+    } else {
+        None
+    };
+    let (len, width) = match recycle_slot {
+        Some((_, cap)) => (cap, cap),
+        None => (buffer_piece(size)?, size.max(1)),
+    };
     let pool = match kind {
         CpuBuffer::Upload => &UPLOADS,
         CpuBuffer::Shared => &SHARED,
@@ -1511,7 +1857,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             },
         };
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: if kind == CpuBuffer::Shared { SHARED_BLOCK } else { BLOCK },
             Properties: properties,
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
@@ -1548,7 +1894,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
     };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(1),
+        Width: width,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -1576,6 +1922,9 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };
     }
     give_back_to(&made, piece, 0, pool);
+    if let Some((idx, cap)) = recycle_slot {
+        keep_recycled_upload(device, idx, cap, &made, data.cast());
+    }
     CUT_BUFFERS[kind as usize].fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     crate::book::made(&made, || match kind {

@@ -34,7 +34,7 @@ pub(super) enum Kind {
     /// again from the beginning to the end.
     Poll,
     /// Where a thread of the title's was: `a` the instruction, the stack
-    /// what on its stack may be return addresses.
+    /// what on its stack may be return addresses, `b` the optional cycle counter (0 if absent).
     Sample,
 }
 
@@ -349,20 +349,42 @@ pub(crate) fn polled(at: usize, value: u64) {
 /// Threads of the title's that submit or present.
 static TITLES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
+/// K22 had 51.24 ms outside spans on a mapper that never submitted.
+/// Separate slots keep paging traffic from crowding out submitters.
+static MAPPERS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+pub(super) fn sample_maps() -> bool {
+    crate::asked_for!("VICTORY_TIMELINE_MAPS")
+}
+
+pub(crate) fn mapping_thread() {
+    if on() && sample_maps() {
+        register(&MAPPERS, thread());
+    }
+}
+
 /// This thread is one of the title's that submit: what it does is sampled.
 #[inline(always)]
 pub(crate) fn title_thread() {
     if !on() {
         return;
     }
-    let id = thread();
-    for place in &TITLES {
+    register(&TITLES, thread());
+}
+
+fn register(slots: &[AtomicU32], id: u32) {
+    for place in slots {
         match place.load(Ordering::Relaxed) {
             there if there == id => return,
             0 if place.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed).is_ok() => return,
             _ => {}
         }
     }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
 }
 
 /// Looks every quarter of a millisecond where the title's submitting threads
@@ -378,23 +400,33 @@ fn sample() {
     #[repr(C, align(16))]
     struct Aligned(CONTEXT);
     let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
+    let maps = sample_maps();
+    let extra = if maps { windows_sys::Win32::System::Threading::THREAD_QUERY_LIMITED_INFORMATION } else { 0 };
     while on() {
-        for place in &TITLES {
+        for (i, place) in TITLES.iter().chain(&MAPPERS).enumerate() {
             let id = place.load(Ordering::Relaxed);
-            if id == 0 {
+            if id == 0 || (i >= TITLES.len() && TITLES.iter().any(|t| t.load(Ordering::Relaxed) == id)) {
                 continue;
             }
             let thread = match open.iter().find(|o| o.0 == id) {
                 Some(o) => o.1,
                 None => {
                     // SAFETY: a thread of our own process.
-                    let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, id) };
+                    let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | extra, 0, id) };
                     open.push((id, handle));
                     handle
                 }
             };
             if thread.is_null() {
                 continue;
+            }
+            let mut cycles = 0;
+            if maps {
+                // SAFETY: our open thread handle has query access and the
+                // counter is writable. Zero means no usable reading.
+                if unsafe { QueryThreadCycleTime(thread, &mut cycles) } == 0 {
+                    cycles = 0;
+                }
             }
             let mut words = [0usize; 64];
             // SAFETY: zeroed is a valid CONTEXT; the thread is another one of
@@ -426,7 +458,7 @@ fn sample() {
             for (frame, word) in frames.iter_mut().zip(near) {
                 *frame = word;
             }
-            put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames));
+            put_of(id, Kind::Sample, "a sample", (t, t), at as u64, cycles, keep(frames));
         }
         let until = ticks() + frequency() / 4000;
         while ticks() < until {
@@ -668,7 +700,7 @@ pub(super) fn end() -> Data {
     // Those about to write do.
     std::thread::sleep(std::time::Duration::from_millis(20));
     let taken = NEXT.load(Ordering::SeqCst);
-    TITLES.iter().for_each(|t| t.store(0, Ordering::SeqCst));
+    TITLES.iter().chain(&MAPPERS).for_each(|t| t.store(0, Ordering::SeqCst));
     let slots = SLOTS.load(Ordering::Acquire);
     let mut events = Vec::with_capacity(taken.min(EVENTS));
     for at in 0..taken.min(EVENTS) {

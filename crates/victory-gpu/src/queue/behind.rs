@@ -875,17 +875,28 @@ impl Work for Job {
                         placement_whole,
                         shown.frame,
                     );
-                    // Capture texture states synchronously on `victory-submit` before
-                    // handing off to `victory-send` so Frame N+1 preparing cannot race
-                    // against `texture.state` reads for Frame N's present copy.
+                    // Capture texture states and (when native DLSS-G is active)
+                    // Streamline frame inputs synchronously on `victory-submit`
+                    // before handing off to `victory-send` so Frame N+1 preparing
+                    // cannot race against Frame N's present copy or FG tags.
                     let state = if state == u32::MAX { texture.state.load(Relaxed) } else { state };
                     let overlay = overlay.map(|(ov, ov_state)| {
                         let st = if ov_state == u32::MAX { ov.state.load(Relaxed) } else { ov_state };
                         (ov, st)
                     });
+                    let captured_fg = (can_async && crate::streamline::dlss_fg_only()).then(|| {
+                        static LOGGED: std::sync::Once = std::sync::Once::new();
+                        LOGGED.call_once(|| {
+                            tracing::info!(
+                                "async DLSS Frame Generation present active (VICTORY_ASYNC_PRESENT_FG=1): \
+                                 overlapping Frame N+1 submission prep on victory-submit with Present on victory-send"
+                            );
+                        });
+                        crate::streamline::capture_present_inputs(&texture.texture, overlay.is_some())
+                    });
                     let run_present = move || {
                         let over = overlay.as_ref().map(|(ov, st)| (&ov.texture, *st));
-                        super::show_planes(&texture.texture, state, over, shown);
+                        super::show_planes_with(&texture.texture, state, over, shown, captured_fg);
                         QUEUED.fetch_sub(1, Relaxed);
                     };
                     if can_async {

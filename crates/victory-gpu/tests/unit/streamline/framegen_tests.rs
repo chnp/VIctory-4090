@@ -92,3 +92,23 @@ fn framegen_multiplier_mapping_and_clamping() {
     assert_eq!(resolve_generated(4, 1, 1), 4, "Non-zero error code preserves asked multiplier");
     assert_eq!(resolve_generated(5, 0, 0), 5, "Zero max from driver falls back to asked multiplier");
 }
+
+#[test]
+fn a_later_upscale_cannot_recycle_present_tags_after_a_loading_gap() {
+    // Streamline 2.14.16 keys a 32-entry ring by frame before viewport.
+    // With 33 unscaled presents, SR #2 used to alias pending FG frame 34.
+    for loading in [33u64, 65, 15_585] {
+        let present = loading + 1;
+        let next_sr = upscale_frame(2, Some(present));
+        assert_ne!(next_sr % 32, present % 32);
+        assert_eq!(upscale_frame(1, Some(loading)), present);
+        assert_eq!(next_sr, present + 1);
+    }
+}
+
+#[test]
+fn standalone_upscaling_keeps_its_serial_and_shared_tokens_wrap_at_the_abi() {
+    assert_eq!(upscale_frame(51, None), 51);
+    assert_eq!(upscale_frame(6, Some(u32::MAX as u64)) as u32, 0);
+    assert_eq!(upscale_frame(7, Some(u64::MAX)), 0);
+}

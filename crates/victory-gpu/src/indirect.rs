@@ -687,8 +687,11 @@ fn record_clamp_inner(
                 pre[pre_n] = D3D12_BUFFER_BARRIER {
                     SyncBefore: source_sync_before,
                     SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                        | D3D12_BARRIER_ACCESS_COPY_DEST,
+                    // D3D12 Enhanced Barriers forbid combining two write access bits
+                    // (`UNORDERED_ACCESS | COPY_DEST`) on a single `D3D12_BUFFER_BARRIER`;
+                    // `ACCESS_COMMON` with `source_sync_before` (shading | copy) flushes
+                    // both write scopes legally under both retail `D3D12Core.dll` and Debug Layer.
+                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
                     AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
                     pResource: p_res,
                     Offset: 0,

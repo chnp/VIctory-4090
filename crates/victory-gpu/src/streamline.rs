@@ -48,6 +48,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
+use crate::cardmeter::{Kind as MeterKind, dlss_span};
 use crate::object::Object;
 
 /// Where `sl.interposer.dll` is looked for without `VICTORY_STREAMLINE_DIR`.
@@ -405,6 +406,13 @@ pub fn mfg_loaded() -> bool {
 /// swap chain (used to keep frame-token sequencing synchronous with Present).
 pub(crate) fn fg_active() -> bool {
     FG_READY.load(Acquire) || fsr::fg_active() || fsr::ml_active()
+}
+
+/// Whether native Streamline DLSS Frame Generation is active on the proxied
+/// swap chain without FSR frame generation (eligible for async Present handoff
+/// onto `victory-send` under `VICTORY_ASYNC_PRESENT_FG`).
+pub(crate) fn dlss_fg_only() -> bool {
+    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) && !fsr::fg_active() && !fsr::ml_active()
 }
 
 /// Streamline's watchdog noticed that the combined diagnostic skipped its present hook.
@@ -1558,6 +1566,7 @@ pub fn upscale(up: &Upscale) -> Taken {
         return Taken::No(why);
     }
     let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+    let sl_frame = upscale_frame(id, dlss_fg_only().then(crate::queue::frame_count));
     let up = *up;
     let asked = crate::list::external(
         up.list,
@@ -1565,13 +1574,24 @@ pub fn upscale(up: &Upscale) -> Taken {
             if framegen {
                 note(host, &up, id);
             }
-            dlss && evaluate(host, &up, id)
+            dlss && evaluate(host, &up, id, sl_frame)
         }),
     );
     if !asked {
         return Taken::No("the title's list records nowhere (no host list)");
     }
     if dlss { Taken::Dlss } else { Taken::Noted }
+}
+
+/// Streamline 2.14.16 groups tags by frame *before* viewport. Even local
+/// evaluate tags enter the ring. After a loading gap the next SR serial can
+/// evict the previous present's depth and motion (E20, 19 missing pairs).
+/// Capture the next queue present on the calling thread, before deferred
+/// list recording can see a later frame. Keep the private submission serial
+/// for note/submitted and for standalone SR, including the offline probes.
+/// https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/source/plugins/sl.common/resourceTaggingForFrame.cpp#L78-L118
+fn upscale_frame(id: u64, queued: Option<u64>) -> u64 {
+    queued.map_or(id, |count| count.wrapping_add(1))
 }
 
 /// The title's own upscaling ran for this reason.
@@ -2148,7 +2168,7 @@ fn bypass_dlss_pass(
 
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
 /// title's list is now). Whether it recorded anything.
-fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
+fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, sl_frame: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
     let camera = up.camera;
     let fail = |why: &str| {
@@ -2189,6 +2209,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             && (i != EXPOSURE || camera.flags & plan::FFX_AUTO_EXPOSURE == 0)
     };
     let mut textures: Textures = Default::default();
+    let inputs_meter = dlss_span(&host.list, MeterKind::DlssInputs);
     for i in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT] {
         if !used(i) {
             continue;
@@ -2206,9 +2227,12 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
+    drop(inputs_meter);
     #[cfg(feature = "diagnostics")]
     let wbi_tok = host.wbi_begin(|| format!("dlss_eval id={id}"));
-    let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id);
+    let sr_meter = dlss_span(&host.list, MeterKind::DlssSr);
+    let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, sl_frame);
+    drop(sr_meter);
     #[cfg(feature = "diagnostics")]
     host.wbi_end(wbi_tok);
     let recorded = match recorded {
@@ -2229,6 +2253,8 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     }
     if all == 1 || recorded.changed {
         tracing::info!(
+            id,
+            sl_frame,
             render = ?camera.render,
             output = ?camera.output,
             mode = plan::sl_mode_name(recorded.mode),
@@ -2547,12 +2573,13 @@ static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// The two textures the copies go to in turn (a present reads one while the
-/// next frame's lists may already be recorded), with their size and format.
+/// The four textures the copies go to in turn (a present reads one on
+/// `victory-send` while Frame N+1 is prepared on `victory-submit` and Frame
+/// N+2's lists may already be recorded), with their size and format.
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 2],
+    textures: [ID3D12Resource; 4],
 }
 
 // SAFETY: as above.
@@ -2625,11 +2652,13 @@ pub(crate) fn before_target_draw(
     // The target as a copy's source: the composite's own preparation makes
     // it a render target again.
     const COPY_SOURCE: u32 = 0x800;
+    let copy_meter = dlss_span(&list.list, MeterKind::HudlessCopy);
     crate::list::ensure_state(list, target, COPY_SOURCE);
     // SAFETY: an open list; the source is in the copy source state in it,
     // ours stays a copy's destination; same size, one level, formats of one
     // family.
     unsafe { list.list.CopyResource(&copy, texture) };
+    drop(copy_meter);
     list.keep(&copy);
     list.keep(texture);
     let mut pending = lock(&HUD_PENDING);
@@ -2678,15 +2707,17 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     if textures.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
         let device = &crate::host::host()?.device;
         let make = || texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST);
-        match (make(), make()) {
-            (Ok(a), Ok(b)) => *textures = Some(HudlessTextures { size, format: format.0, textures: [a, b] }),
-            (Err(e), _) | (_, Err(e)) => {
+        match (make(), make(), make(), make()) {
+            (Ok(a), Ok(b), Ok(c), Ok(d)) => {
+                *textures = Some(HudlessTextures { size, format: format.0, textures: [a, b, c, d] })
+            }
+            (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
                 once!(warn, error = %e, "DLSS Frame Generation: no texture for the colour without the interface; none is tagged");
                 return None;
             }
         }
     }
-    textures.as_ref().map(|t| t.textures[(id % 2) as usize].clone())
+    textures.as_ref().map(|t| t.textures[(id % 4) as usize].clone())
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -2734,11 +2765,51 @@ pub(crate) struct Presenting {
     frame: u32,
 }
 
+/// Frame N's Streamline DLSS-G inputs snapshotted synchronously on
+/// `victory-submit` before handing Present off to `victory-send`
+/// (`VICTORY_ASYNC_PRESENT_FG`), so Frame N+1 preparation cannot overwrite
+/// `SUBMITTED`, `HUD_SUBMITTED`, or live `HostTexture::state` before Frame N
+/// tags its resources.
+pub(crate) struct CapturedFg {
+    fresh: Option<(u64, Source, Source, plan::Camera)>,
+    hudless: Option<ID3D12Resource>,
+}
+
+// SAFETY: `Source` and `ID3D12Resource` are free-threaded D3D12 COM handles.
+unsafe impl Send for CapturedFg {}
+
+/// Snapshots Frame N's latest submitted upscaling (freezing `Source::Host`
+/// states into `Source::Fixed`) and hudless copy synchronously on
+/// `victory-submit` prior to async Present handoff.
+pub(crate) fn capture_present_inputs(base: &ID3D12Resource, has_overlay: bool) -> CapturedFg {
+    let hudless = if !has_overlay && hudless_wanted() { hudless_for(base) } else { None };
+    let fresh = {
+        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+        latest
+            .as_ref()
+            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
+            .map(|n| {
+                let (d_res, d_state) = n.depth.current();
+                let (m_res, m_state) = n.motion.current();
+                (n.id, Source::Fixed(d_res, d_state), Source::Fixed(m_res, m_state), n.camera)
+            })
+    };
+    if let Some((id, ..)) = fresh {
+        PRESENTED_ID.fetch_max(id, Relaxed);
+    }
+    CapturedFg { fresh, hudless }
+}
+
 /// Before our swap chain's Present of title frame `frame`: with frame
 /// generation, the frame's latency markers, constants and tags, and whether
 /// frame generation runs on it (it does when an upscaling was submitted
 /// since the last present, and the present is not a movie plane).
-pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Option<Presenting> {
+pub(crate) fn present_begins(
+    frame: u64,
+    planes: Planes<'_>,
+    video: bool,
+    captured: Option<CapturedFg>,
+) -> Option<Presenting> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
     }
@@ -2749,9 +2820,17 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         once!(warn, "DLSS Frame Generation: the line of submissions did not start; frame generation stays off");
         return None;
     }
+    let (captured_hudless, captured_fresh) = match captured {
+        Some(c) => (Some(c.hudless), Some(c.fresh)),
+        None => (None, None),
+    };
     // Where the interface is no plane of its own (Series X): the copy of
     // this texture taken in front of the title's interface composite.
-    let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
+    let hudless = match captured_hudless {
+        Some(h) => h,
+        None if planes.overlay.is_none() && hudless_wanted() => hudless_for(planes.base.0),
+        None => None,
+    };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else {
         once!(warn, "DLSS Frame Generation: present_begins: Streamline or its functions not set");
         return None;
@@ -2785,16 +2864,20 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
-    let fresh = {
-        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        latest
-            .as_ref()
-            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+    let fresh = match captured_fresh {
+        Some(f) => f,
+        None => {
+            let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+            latest
+                .as_ref()
+                .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
+                .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+        }
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    let upscale_id = fresh.as_ref().map(|f| f.0);
     let on = if let Some((id, depth, motion, camera)) = fresh {
-        PRESENTED_ID.store(id, Relaxed);
+        PRESENTED_ID.fetch_max(id, Relaxed);
         let plan = PLAN.get()?;
         // (Frame generation reads the camera's planes and matrices: the
         // nearer plane is the near one, whichever way the title names them.)
@@ -2920,6 +3003,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         let code = unsafe { set_options(&viewport, &options) };
         tracing::info!(
             frame,
+            upscale_id,
             on,
             times = if on { generated + 1 } else { 0 },
             code,

@@ -18,6 +18,67 @@ fn block() -> AsyncBlock {
     }
 }
 
+#[test]
+fn background_saves_own_their_input_and_cannot_overtake_an_earlier_update() {
+    let root = tempfile::tempdir().unwrap();
+    let this = &raw const OBJECT;
+    let make = |value: &[u8]| give(Update {
+        name: "Slot".into(),
+        dir: container_dir(root.path(), "Slot"),
+        display: Some("ordered".into()),
+        changes: vec![("a".into(), Some(value.to_vec()))],
+    });
+    // Hold the preceding transaction without sleeps or a slow real disk.
+    let held = saves_lock();
+    let (mut a, mut b) = (block(), block());
+    let first = make(b"first");
+    let last = make(b"last");
+    assert_eq!(submit_async(this, first, &mut a), S_OK);
+    close_update(this, first);
+    assert_eq!(submit_async(this, last, &mut b), S_OK);
+    close_update(this, last);
+    assert_eq!(xasync::XAsyncGetStatus(&mut a, false), xasync::E_PENDING);
+    assert_eq!(xasync::XAsyncGetStatus(&mut b, false), xasync::E_PENDING);
+    assert!(!container_dir(root.path(), "Slot").exists());
+    drop(held);
+    drain();
+    assert_eq!(xasync::XAsyncGetStatus(&mut a, true), S_OK);
+    assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+    assert_eq!(state(root.path()), Some(("ordered".into(), vec![("a".into(), "last".into())])));
+    assert_eq!(current(&container_dir(root.path(), "Slot")).unwrap().unwrap().highest, 2);
+}
+
+#[test]
+fn refused_async_begin_releases_its_place_without_committing() {
+    let root = tempfile::tempdir().unwrap();
+    let u = Update {
+        name: "Slot".into(),
+        dir: container_dir(root.path(), "Slot"),
+        display: None,
+        changes: vec![("a".into(), Some(b"refused".to_vec()))],
+    };
+    assert_eq!(submit_async(&raw const OBJECT, &u, std::ptr::null_mut()), E_INVALIDARG);
+    assert_eq!(update(root.path(), "later", &[("a", Some("ok"))]), S_OK);
+    assert_eq!(current(&u.dir).unwrap().unwrap().highest, 1);
+}
+
+#[test]
+fn background_io_failure_reaches_the_async_block_and_the_next_operation_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let u = Update {
+        name: "Slot".into(),
+        dir: root.path().join("file"),
+        display: None,
+        changes: vec![("a".into(), Some(b"refused".to_vec()))],
+    };
+    std::fs::write(&u.dir, b"occupied").unwrap();
+    let mut b = block();
+    assert_eq!(submit_async(&raw const OBJECT, &u, &mut b), S_OK);
+    assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NO_ACCESS);
+    assert_eq!(std::fs::read(&u.dir).unwrap(), b"occupied");
+    assert_eq!(update(root.path(), "later", &[("a", Some("ok"))]), S_OK);
+}
+
 static STEPS: AtomicU32 = AtomicU32::new(0);
 
 /// In a child process of the crash test, stops for good at the step

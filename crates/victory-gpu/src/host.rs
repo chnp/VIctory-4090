@@ -32,12 +32,20 @@ pub(crate) fn pc_state(state: u32) -> u32 {
     state & 0x01ff_ffff
 }
 
-/// A console state as a host texture state: PC bits only, and none of the
-/// buffer-only ones the console allows on textures (vertex, constant and
-/// index buffer, stream out, indirect arguments, as in "generic read").
+/// A console state as a host texture state: valid direct-queue PC texture bits
+/// only, stripping buffer-only / video / RT-AS / VRS bits and collapsing any
+/// write+read or multi-write bit combination (or `RESOLVE_SOURCE` mixed with
+/// other bits) to `COMMON (0)` so legacy `ResourceBarrier(TRANSITION)` never
+/// rejects the command list with `E_INVALIDARG (0x80070057)`.
 pub(crate) fn texture_state(state: u32) -> u32 {
-    const BUFFER_ONLY: u32 = 0x1 | 0x2 | 0x100 | 0x200;
-    pc_state(state) & !BUFFER_ONLY
+    const VALID_TEX: u32 = 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x400 | 0x800 | 0x1000 | 0x2000;
+    const SOLO_ONLY: u32 = 0x4 | 0x8 | 0x10 | 0x400 | 0x1000 | 0x2000;
+    let masked = pc_state(state) & VALID_TEX;
+    if (masked & SOLO_ONLY) != 0 && masked.count_ones() > 1 {
+        0
+    } else {
+        masked
+    }
 }
 
 /// Render target views live only until their command is recorded, so a
@@ -409,10 +417,47 @@ unsafe fn ensure_aside<'a>(
     Ok(aside.as_mut().expect("aside initialized"))
 }
 
+/// From VIctory-4090 a545b87b. Never initialise HOST to report a timeout:
+/// the device can itself be in the middle of creation during these waits.
+/// Waits on Win32 event `event` in `10_000 ms` intervals instead of bare
+/// `INFINITE`. Short waits complete in one kernel call. Longer waits
+/// log `tracing::warn!` with `stage`, a lower bound on elapsed seconds,
+/// and `GetDeviceRemovedReason()`, then continue waiting without aborting.
+///
+/// # Safety
+/// `event` must be a valid, live Win32 event handle for the duration of the wait.
+pub(crate) unsafe fn wait_event_watchdog(
+    device: Option<&ID3D12Device>,
+    event: HANDLE,
+    stage: &str,
+) -> windows::Win32::Foundation::WAIT_EVENT {
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    const POLL_MS: u32 = 10_000;
+    let mut polls = 0u64;
+    loop {
+        // SAFETY: caller guarantees `event` is a valid live handle.
+        let status = unsafe { WaitForSingleObject(event, POLL_MS) };
+        if status != WAIT_TIMEOUT {
+            return status;
+        }
+        polls += 1;
+        let waited_s = polls * 10;
+        let removed = device.or_else(|| HOST.get()?.as_ref().map(|h| &h.device)).map(|d| {
+            // SAFETY: plain device-removed status query.
+            unsafe { d.GetDeviceRemovedReason() }
+        });
+        tracing::warn!(
+            stage,
+            waited_s,
+            device_removed = ?removed,
+            "GPU fence wait exceeded 10s (still waiting)"
+        );
+    }
+}
+
 /// Runs one 16-byte fence-flushing copy on the `ASIDE` NORMAL-priority `COPY`
 /// queue to ensure prior page-table updates are visible on the GPU.
 fn flush_aside(device: &ID3D12Device, aside: &mut Option<Aside>) -> windows::core::Result<()> {
-    use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
     // SAFETY: caller holds `ASIDE` lock; objects live inside `Aside`.
     unsafe {
         let a = ensure_aside(device, aside)?;
@@ -423,7 +468,7 @@ fn flush_aside(device: &ID3D12Device, aside: &mut Option<Aside>) -> windows::cor
         a.queue.Signal(&a.fence, a.value)?;
         if a.fence.GetCompletedValue() < a.value {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+            wait_event_watchdog(Some(device), a.event, "flush_aside");
         }
         #[cfg(feature = "diagnostics")]
         wbi::check_removed_quiet(device, "mapped_after");
@@ -823,7 +868,7 @@ fn sweep() {
         send::trim();
     }
     uav_pool::sweep_uav_spare();
-    let video = host().and_then(|h| h.video_memory());
+    let video = host().and_then(|h| h.video_memory_fresh());
     crate::pool::room(video);
     memory_now(video);
     crate::pipeline::trim_library();
@@ -1302,7 +1347,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         seen = target;
         if unsafe {
             clock.fence.SetEventOnCompletion(target, event).is_err()
-                || WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0
+                || wait_event_watchdog(None, event, "card_clock") != WAIT_OBJECT_0
                 || !(target..u64::MAX).contains(&clock.fence.GetCompletedValue())
         } {
             continue;
@@ -1789,6 +1834,12 @@ pub(crate) struct HostList {
     /// Set once `coming` is populated so `take_coming`/`reset` skip locking on
     /// the 99% of lists with no background heap-buffer pass attached.
     has_coming: std::sync::atomic::AtomicBool,
+    /// Set when `ID3D12GraphicsCommandList::Close()` returned `E_INVALIDARG`
+    /// while the device remained healthy. Retail `D3D12Core.dll` rejects
+    /// `Reset()` on a command list whose `Close()` failed, so a quarantined
+    /// list is omitted from `ExecuteCommandLists` (while preserving its
+    /// CPU-side bottom-of-pipe `writes`) and dropped rather than recycled.
+    poisoned_close: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one: taken
     /// from [`PRELUDES`] when a submission of the list first needs one, given
     /// back when the list is reset (every submission of it has run).
@@ -2781,6 +2832,62 @@ struct DeferredSummary {
     pure_refresh: bool,
 }
 
+/// Launch the write watch before building the full batch even when some
+/// lists lack summaries (upstream 98dc087d). Only skip identical byte
+/// intervals: the publication filter runs before rounding to 64 KiB.
+/// A tag collision costs a redundant check, never an omitted range.
+struct EarlyRanges {
+    last_bundle: usize,
+    tags: [(usize, usize); 256],
+}
+
+impl Default for EarlyRanges {
+    fn default() -> Self {
+        Self { last_bundle: 0, tags: [(0, 0); 256] }
+    }
+}
+
+impl EarlyRanges {
+    fn collect(&mut self, def: &Deferred, ranges: &mut Vec<(usize, usize)>) {
+        let mut push = |from: usize, to: usize| {
+            if from >= to {
+                return;
+            }
+            let slot = ((from >> 16).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) & 255;
+            let tag = &mut self.tags[slot];
+            if *tag != (from, to) {
+                *tag = (from, to);
+                ranges.push((from, to));
+            }
+        };
+        if let Some((_, bundle)) = &def.coming_bundle {
+            let key = std::sync::Arc::as_ptr(bundle) as usize;
+            if key != self.last_bundle {
+                self.last_bundle = key;
+                for &(from, to) in &bundle.ask_ranges {
+                    push(from, to);
+                }
+            }
+        }
+        if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
+            for &(from, to) in &summary.ask_ranges {
+                push(from, to);
+            }
+        } else {
+            for step in &def.copies {
+                match step {
+                    Step::Refresh(shadow, at, len) if shadow.asked_ahead() => push(*at, at.saturating_add(*len)),
+                    Step::Texture(staging) if staging.asks_watch() => {
+                        let (at, len) = staging.memory();
+                        push(at, at.saturating_add(len));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 impl Deferred {
     #[inline]
     fn has_copy_fast(&self) -> bool {
@@ -3148,6 +3255,15 @@ impl Deferred {
         self.active_shared = None;
         self.summary = None;
         self.coming_bundle = None;
+    }
+
+    /// Clears all recorded GPU work while preserving CPU-side bottom-of-pipe
+    /// `writes` (`write32`/`write64` signals) so recovering a poisoned command
+    /// list into a no-op never deadlocks a title waiting on those writes.
+    pub(super) fn clear_keeping_writes(&mut self) {
+        let writes = std::mem::take(&mut self.writes);
+        self.clear();
+        self.writes = writes;
     }
 }
 
@@ -3950,6 +4066,7 @@ impl Host {
                 has_twins: std::sync::atomic::AtomicBool::new(false),
                 has_prelude: std::sync::atomic::AtomicBool::new(false),
                 has_coming: std::sync::atomic::AtomicBool::new(false),
+                poisoned_close: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -4455,7 +4572,7 @@ impl Host {
         let wait_for_fetch = || {
             let waiting = fetch_fence_time.is_some().then(Instant::now);
             // SAFETY: this thread owns the event and armed it for this fetch.
-            unsafe { WaitForSingleObject(event, INFINITE) };
+            unsafe { wait_event_watchdog(None, event, "fetch") };
             if let (Some(waiting), Some(elapsed)) = (waiting, fetch_fence_time) {
                 *elapsed = waiting.elapsed();
             }
@@ -4961,7 +5078,7 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    wait_event_watchdog(Some(&self.device), self.event, "card_back");
                     stood(waiting);
                     working(was_working);
                     #[cfg(feature = "diagnostics")]
@@ -5016,6 +5133,175 @@ impl Host {
     /// GPU work and waits for the upload list's fence before returning.
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
         let _ = self.submit(&[list], &[], false, false);
+    }
+
+    /// Executes a decoration-bake texture upload list (`draw.rs::early_textures`)
+    /// without draining in-flight GPU flights (`WHY_SYNC`) or holding
+    /// `self.submitted` across CPU staging / GPU fence waits
+    /// (`VICTORY_BAKE_ASYNC_SUBMIT`, default on).
+    ///
+    /// Refreshes `Step::Texture` staging buffers on the calling thread, holds
+    /// `self.submitted` for ~20 us only to run `plan_prelude` and enqueue onto
+    /// `victory-send` in exact `SENDS` FIFO order, then waits on the private
+    /// `BAKE_FENCE` completely outside `self.submitted`. Falls back cleanly to
+    /// [`Host::execute_sync_internal`] when non-texture steps or in-flight
+    /// shader writes overlap the staging ranges.
+    pub(crate) fn execute_bake_upload(&self, list: &HostList) {
+        let fast = split_send() && late() && bake_async_submit() && !upcheck::on() && !IN_SENDER.get();
+        #[cfg(feature = "diagnostics")]
+        let fast = fast && !wbi_trace_on();
+        if !fast {
+            self.execute_sync_internal(list);
+            return;
+        }
+        let Some(fence) = bake_fence(self) else {
+            self.execute_sync_internal(list);
+            return;
+        };
+        let pure_texture = {
+            let def = list.deferred();
+            def.coming_bundle.is_none()
+                && def.copies.iter().all(|s| matches!(s, Step::Texture(_) | Step::Host(_, (0, 0))))
+                && list.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        };
+        if !pure_texture {
+            self.execute_sync_internal(list);
+            return;
+        }
+        let touches_flight = {
+            let def = list.deferred();
+            let line = line();
+            !line.written.is_empty()
+                && def.copies.iter().any(|s| match s {
+                    Step::Texture(staging) => {
+                        let (at, len) = staging.memory();
+                        len > 0 && touches(&line.written, at, at.saturating_add(len))
+                    }
+                    _ => false,
+                })
+        };
+        if touches_flight {
+            self.execute_sync_internal(list);
+            return;
+        }
+        if list.is_poisoned_close() {
+            self.execute_sync_internal(list);
+            return;
+        }
+        let Ok(cl): windows::core::Result<ID3D12CommandList> = list.list.cast() else {
+            self.execute_sync_internal(list);
+            return;
+        };
+        let (uploads, steps) = {
+            let mut batch = Batch::reused();
+            let steps = {
+                let mut def = list.deferred();
+                for step in &def.copies {
+                    if let Step::Texture(staging) = step
+                        && batch.staging_due(staging)
+                    {
+                        batch.due.push(staging.clone());
+                    }
+                }
+                std::mem::take(&mut def.copies)
+            };
+            batch.refresh_textures();
+            let uploads = list.prelude_uploads(&mut batch);
+            batch.give_back();
+            (uploads, steps)
+        };
+        self.submit_bake_item_and_wait(fence, Some((list, uploads, cl, steps)));
+    }
+
+    /// Waits for all work already queued on `victory-send` to complete on the
+    /// GPU via `BAKE_FENCE` without settling flights or holding `self.submitted`
+    /// across the GPU wait (`draw.rs::early_textures` publish-only branch).
+    pub(crate) fn wait_bake_queue_barrier(&self) {
+        let fast = split_send() && late() && bake_async_submit() && !upcheck::on() && !IN_SENDER.get();
+        #[cfg(feature = "diagnostics")]
+        let fast = fast && !wbi_trace_on();
+        if !fast {
+            settle_for_fence();
+            return;
+        }
+        let Some(fence) = bake_fence(self) else {
+            settle_for_fence();
+            return;
+        };
+        self.submit_bake_item_and_wait(fence, None);
+    }
+
+    fn submit_bake_item_and_wait(
+        &self,
+        fence: &'static ID3D12Fence,
+        work: Option<(&HostList, Vec<(crate::texture::PreludeUpload, bool)>, ID3D12CommandList, Vec<Step>)>,
+    ) {
+        struct BakeEvent(HANDLE);
+        impl Drop for BakeEvent {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    // SAFETY: owned Win32 event handle created by `CreateEventW`.
+                    unsafe {
+                        let _ = windows::Win32::Foundation::CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+        thread_local! {
+            static BAKE_EVENT: std::cell::RefCell<Option<BakeEvent>> = const { std::cell::RefCell::new(None) };
+        }
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                "non-blocking decoration-bake uploads active (VICTORY_BAKE_ASYNC_SUBMIT=1): \
+                 submitting bake texture uploads via victory-send without WHY_SYNC settles"
+            );
+        });
+        ensure_sender_started();
+        EVER_PUBLISHED.store(true, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let ticket = {
+            let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let (plan, cl, steps) = match work {
+                Some((list, uploads, cl, steps)) => (list.plan_prelude(uploads), Some(cl), steps),
+                None => (None, None, Vec::new()),
+            };
+            let ticket = BAKE_FENCE_VAL.fetch_add(1, Ordering::AcqRel) + 1;
+            {
+                let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                sends.0.push_back(SendItem::BakeUpload(BakeUploadItem {
+                    list: cl,
+                    plan,
+                    steps,
+                    ticket,
+                    done: tx,
+                }));
+                sends.1 += 1;
+            }
+            ticket
+        };
+        SENDS_MOVED.notify_all();
+        let done = rx.recv().ok();
+        // SAFETY: `fence` is a static live D3D12 fence.
+        let completed = unsafe { fence.GetCompletedValue() };
+        if !fence_reached(completed, ticket) {
+            BAKE_EVENT.with_borrow_mut(|slot| {
+                let ev = slot.get_or_insert_with(|| {
+                    // SAFETY: creating a plain thread-local auto-reset Win32 event.
+                    let h = unsafe { CreateEventW(None, false, false, None) }
+                        .unwrap_or_else(|e| fail(format_args!("no event for bake upload fence wait: {e}")));
+                    BakeEvent(h)
+                });
+                // SAFETY: `fence` is static live D3D12 fence and `ev.0` is owned by this thread.
+                unsafe { wait_host_fence(fence, ticket, ev.0, "bake upload") };
+            });
+        }
+        if let Some(d) = done {
+            if let Some(alloc) = d.prelude {
+                give_back_one_prelude(alloc);
+            }
+            drop(d._plan);
+        }
     }
 
     /// Probe only (`upscaler-check --combined`, `VICTORY_CHECK_SR_ASYNC=1`):
@@ -5616,7 +5902,7 @@ impl Host {
                             working(false);
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
+                            wait_event_watchdog(Some(&self.device), self.event, "settle_late");
                             stood(waiting);
                             working(true);
                         }
@@ -5840,33 +6126,12 @@ impl Host {
         // immediately from pre-built `DeferredSummary::ask_ranges` (~0.02 ms),
         // overlapping `victory-ask` with `card_steps`, `Batch::copy_spans`, and
         // `cross::plan` instead of waiting for `copy_spans` first.
-        let mut spans_built_early = false;
         let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
             let t_sp = crate::watch::prof_refresh().then(std::time::Instant::now);
             batch.ranges.clear();
-            let mut all_summarized = true;
+            let mut early = EarlyRanges::default();
             for list in runs {
-                let def = list.deferred();
-                if let Some((_, cb)) = &def.coming_bundle {
-                    batch.ranges.extend_from_slice(&cb.ask_ranges);
-                }
-                if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
-                    batch.ranges.extend_from_slice(&summary.ask_ranges);
-                } else if !def.copies.is_empty() {
-                    all_summarized = false;
-                    break;
-                }
-            }
-            if !all_summarized {
-                batch.copy_spans(runs, parts);
-                let Batch { spans, ranges, pre_front_due, .. } = &mut batch;
-                ranges.clear();
-                ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
-                ranges.extend(pre_front_due.iter().filter(|t| t.asks_watch()).filter_map(|t| {
-                    let (at, len) = t.memory();
-                    (len > 0).then(|| (at, at.saturating_add(len)))
-                }));
-                spans_built_early = true;
+                early.collect(&list.deferred(), &mut batch.ranges);
             }
             if let Some(t) = t_sp {
                 SUBMIT_PROF[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -6022,33 +6287,11 @@ impl Host {
         {
             let t_spans = prof_sub.then(std::time::Instant::now);
             let mut extra_ranges: Vec<(usize, usize)> = Vec::new();
-            if asked_first.is_some() && spans_built_early {
-                // `batch.spans` and `batch.ranges` already cover every list
-                // submitted by the title; only merge `own.list()` if card_steps
-                // prepended one, avoiding a duplicate 216-list scan.
+            if asked_first.is_some() {
+                // The prepended card list may add textures as well as buffers.
+                // Keep it in the same ordering pass as the title lists.
                 if let Some(own) = &own {
-                    batch.add_copy_spans_of(own.list(), &mut extra_ranges);
-                    batch.ranges.extend_from_slice(&extra_ranges);
-                }
-            } else if asked_first.is_some() {
-                // `ask_first` was launched early from `summary.ask_ranges`; build
-                // `batch.spans` (including prepended `own.list()`) now while
-                // `victory-ask` runs concurrently, and collect any newly-watched
-                // or `own.list()` ranges into `extra_ranges` for `ask_more`.
-                if let Some(own) = &own {
-                    let def = own.list().deferred();
-                    if let Some(s) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
-                        extra_ranges.extend_from_slice(&s.ask_ranges);
-                    } else {
-                        for step in &def.copies {
-                            if let Step::Refresh(shadow, address, len) = step
-                                && shadow.asked_ahead()
-                                && *len > 0
-                            {
-                                extra_ranges.push((*address, *address + *len));
-                            }
-                        }
-                    }
+                    EarlyRanges::default().collect(&own.list().deferred(), &mut extra_ranges);
                 }
                 batch.copy_spans(runs, &parts);
                 extra_ranges.extend_from_slice(&batch.extra_ask_ranges);
@@ -6203,8 +6446,9 @@ impl Host {
                 }
             }
         }
+        let upload_cuts = cross::UploadCuts::new(&cross_plan.ops);
         if behind && cross::on()
-            && let Some(wait_val) = cross::stage_noncarded_conflicts(self, &mut batch, &cross_plan.writers, &mut cross_plan.uploads)
+            && let Some(wait_val) = cross::stage_noncarded_conflicts(self, &mut batch, &cross_plan.writers, &upload_cuts, &mut cross_plan.uploads)
         {
             cross::note_noncarded_wait();
             let waiting = std::time::Instant::now();
@@ -6260,16 +6504,18 @@ impl Host {
                 }
                 prelude_jobs.push((slot, n, plan));
             }
-            lists.push(list.list.cast().ok());
-            #[cfg(feature = "diagnostics")]
-            if wbi_trace_on() {
-                let wl = list.wbi_list.load(Ordering::Acquire);
-                let is_own = own.is_some() && n == 0;
-                let np = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).len();
-                list_tags.push(format!("title(L{wl},own={is_own},pipes={np})"));
-                list_seqs.push(wl);
-                let ops = wbi_sync_on().then(|| list.wbi_ops.lock().unwrap_or_else(|e| e.into_inner()).clone());
-                list_ops.push(ops);
+            if !list.is_poisoned_close() {
+                lists.push(list.list.cast().ok());
+                #[cfg(feature = "diagnostics")]
+                if wbi_trace_on() {
+                    let wl = list.wbi_list.load(Ordering::Acquire);
+                    let is_own = own.is_some() && n == 0;
+                    let np = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).len();
+                    list_tags.push(format!("title(L{wl},own={is_own},pipes={np})"));
+                    list_seqs.push(wl);
+                    let ops = wbi_sync_on().then(|| list.wbi_ops.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                    list_ops.push(ops);
+                }
             }
         }
         // When `publish` is true (`VICTORY_SUBMIT_SPLIT=1`), hand planned
@@ -6315,7 +6561,7 @@ impl Host {
         wbi::probe(&self.device, "submit_after_run_deferred");
         batch.fill();
         if !batch.deferred_preupload.is_empty()
-            && let Some((wait_val, fallback)) = cross::stage_deferred_preuploads(self, &mut batch, &mut cross_plan.uploads)
+            && let Some((wait_val, fallback)) = cross::stage_deferred_preuploads(self, &mut batch, &upload_cuts, &mut cross_plan.uploads)
         {
             cross::note_noncarded_wait();
             let waiting = std::time::Instant::now();
@@ -6784,7 +7030,9 @@ impl Host {
                     } else {
                         0
                     };
-                    self.queue.ExecuteCommandLists(group);
+                    if !group.is_empty() {
+                        self.queue.ExecuteCommandLists(group);
+                    }
                     if wbi_trace_on() {
                         wbi::after_submit(
                             &self.device,
@@ -6799,7 +7047,9 @@ impl Host {
                     }
                 }
                 #[cfg(not(feature = "diagnostics"))]
-                self.queue.ExecuteCommandLists(group);
+                if !group.is_empty() {
+                    self.queue.ExecuteCommandLists(group);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     group_base += group.len();
@@ -6816,7 +7066,7 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        wait_event_watchdog(Some(&self.device), self.event, "host_execute_sync");
                         stood(started);
                         working(true);
                     }
@@ -8116,6 +8366,7 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 
 mod buffers;
 pub use buffers::{log_defrag_counters, on_gfx_reload, trigger_gfx_reload};
+pub(crate) use buffers::{VramZone, current_vram_zone, vram_zone, vram_zone_step};
 pub(crate) use buffers::{bind_defrag_counter, transition, trim_spare_local_uavs_to};
 #[cfg(feature = "diagnostics")]
 use buffers::{fault_in, indirects_around};

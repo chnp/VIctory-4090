@@ -955,8 +955,9 @@ pub(super) fn record_check_job(job: CheckJob) -> CheckDone {
                         bars.push(D3D12_BUFFER_BARRIER {
                             SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
                             SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                                | D3D12_BARRIER_ACCESS_COPY_DEST,
+                            // `D3D12_BUFFER_BARRIER` forbids multi-write `UAV | COPY_DEST`;
+                            // `ACCESS_COMMON` flushes both scopes legally.
+                            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
                             AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
                             // SAFETY: non-owning borrow inside `ManuallyDrop`; `shadow_bufs`
                             // owns `buf` across this `Barrier` call.
@@ -981,8 +982,9 @@ pub(super) fn record_check_job(job: CheckJob) -> CheckDone {
                     bars.push(D3D12_BUFFER_BARRIER {
                         SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
                         SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                            | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        // `D3D12_BUFFER_BARRIER` forbids combining write (`UAV`) with
+                        // read (`COPY_SOURCE`); `ACCESS_COMMON` covers both legally.
+                        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
                         AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                         // SAFETY: non-owning borrow inside `ManuallyDrop`; `shared` is `'static`.
                         pResource: std::mem::transmute_copy(&shared.differs_vram),

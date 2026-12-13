@@ -366,6 +366,22 @@ pub(super) fn give_back_preludes(work: PreludeWork) {
     }
 }
 
+pub(super) fn give_back_one_prelude(prelude: (Prelude, u64)) {
+    let mut dropped = false;
+    {
+        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() < PRELUDES_KEPT {
+            kept.push(prelude);
+        } else {
+            drop(prelude);
+            dropped = true;
+        }
+    }
+    if dropped {
+        PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Records one self-contained [`PreludePlan`] into a pooled `(Prelude, u64)`
 /// command allocator/list taken from [`PRELUDES`] (never touching `&HostList`).
 pub(super) fn record_prelude_pooled(plan: &PreludePlan, wbi_list: u32) -> Option<(ID3D12CommandList, (Prelude, u64), u32)> {
@@ -724,6 +740,29 @@ pub(super) struct Handoff {
 // thread that publishes it and then by the sender alone.
 unsafe impl Send for Handoff {}
 
+pub(super) struct BakeUploadDone {
+    pub(super) _plan: Option<PreludePlan>,
+    pub(super) prelude: Option<(Prelude, u64)>,
+    pub(super) _steps: Vec<Step>,
+}
+
+// SAFETY: `PreludePlan`, `Prelude`, and `Step` hold free-threaded D3D12 COM
+// objects and `Arc<Staging>`/`Arc<HostTexture>`s kept alive by the caller
+// until `BAKE_FENCE >= ticket`.
+unsafe impl Send for BakeUploadDone {}
+
+pub(super) struct BakeUploadItem {
+    pub(super) list: Option<ID3D12CommandList>,
+    pub(super) plan: Option<PreludePlan>,
+    pub(super) steps: Vec<Step>,
+    pub(super) ticket: u64,
+    pub(super) done: std::sync::mpsc::SyncSender<BakeUploadDone>,
+}
+
+// SAFETY: D3D12 COM objects and `PreludePlan` are free-threaded and owned
+// exclusively by `victory-send` until returned to the caller via `done`.
+unsafe impl Send for BakeUploadItem {}
+
 pub(super) enum SendItem {
     Submit(Box<Handoff>),
     Present {
@@ -731,7 +770,33 @@ pub(super) enum SendItem {
         fence: u64,
         run: Box<dyn FnOnce() + Send>,
     },
+    BakeUpload(BakeUploadItem),
 }
+
+/// Whether decoration-bake texture uploads (`draw.rs::early_textures`) submit
+/// through `victory-send` with a private GPU fence instead of calling
+/// `execute_sync_internal` (which acquires `host.submitted` across a full
+/// `settle(WHY_SYNC)` GPU pipeline drain and caused 6–15 ms 1% low stalls
+/// during high-speed driving). Default on via `toggled!`.
+pub(super) fn bake_async_submit() -> bool {
+    crate::toggled!("VICTORY_BAKE_ASYNC_SUBMIT")
+}
+
+/// Dedicated GPU fence for non-blocking decoration-bake uploads so they never
+/// perturb `host.fence` / `line()` monotonic flight ordering.
+pub(super) fn bake_fence(host: &Host) -> Option<&'static ID3D12Fence> {
+    static FENCE: OnceLock<Option<ID3D12Fence>> = OnceLock::new();
+    FENCE
+        .get_or_init(|| {
+            // SAFETY: live D3D12 device creating an unshared fence starting at 0.
+            let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+            name(&fence, || "victory: decoration bake upload fence".into());
+            Some(fence)
+        })
+        .as_ref()
+}
+
+pub(super) static BAKE_FENCE_VAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// With [`split_send`]: the submissions and presents published and not taken
 /// by [`sender`] yet, oldest first; how many were published, and how many sent.
@@ -780,11 +845,28 @@ pub(super) fn publish(handoff: Box<Handoff>) {
     SENDS_MOVED.notify_all();
 }
 
+/// Whether `VICTORY_ASYNC_PRESENT_FG` allows offloading native DLSS Frame
+/// Generation presents onto `victory-send` (default on via `toggled!`) so
+/// `victory-submit` prepares Frame N+1 in parallel with Streamline's blocking
+/// `Present` pacing wait while preserving strict FIFO queue order on
+/// `victory-send`.
+pub(super) fn async_present_fg() -> bool {
+    crate::toggled!("VICTORY_ASYNC_PRESENT_FG")
+}
+
+/// Maximum in-flight async presents allowed on `victory-send`: `1` when frame
+/// generation is active (strict Frame N vs N+2 separation and zero added
+/// display latency), `2` otherwise.
+pub(super) fn async_present_cap(fg_active: bool) -> usize {
+    if fg_active { 1 } else { 2 }
+}
+
 /// Whether async Present handoff onto `victory-send` is safe for this frame:
-/// active only when `VICTORY_SUBMIT_SPLIT`, `late_free_present`, and
-/// `VICTORY_ASYNC_PRESENT` are on, frame generation and readbacks are off,
-/// and the swap chain (plus composer if needed) already matches this texture's
-/// dimensions and format so `present_placed` never resizes or calls `settle_now`.
+/// active when `VICTORY_SUBMIT_SPLIT`, `late_free_present`, and
+/// `VICTORY_ASYNC_PRESENT` are on, readbacks are off, frame generation is
+/// either off or native DLSS-G with `VICTORY_ASYNC_PRESENT_FG`, and the swap
+/// chain (plus composer if needed) already matches this texture's dimensions
+/// and format so `present_placed` never resizes or calls `settle_now`.
 pub(crate) fn async_present_enabled_for(
     texture: &ID3D12Resource,
     has_overlay: bool,
@@ -794,7 +876,7 @@ pub(crate) fn async_present_enabled_for(
     if !split_send()
         || !late_free_present()
         || !crate::toggled!("VICTORY_ASYNC_PRESENT")
-        || crate::streamline::fg_active()
+        || (crate::streamline::fg_active() && !(crate::streamline::dlss_fg_only() && async_present_fg()))
         || crate::screenshot::pending()
     {
         return false;
@@ -843,9 +925,10 @@ pub(crate) fn publish_present(run: impl FnOnce() + Send + 'static) {
     ensure_sender_started();
     EVER_PUBLISHED.store(true, Ordering::Relaxed);
     // Bound in-flight async presents BEFORE acquiring `host.submitted`.
-    if SENDS_PRESENTS.load(Ordering::Acquire) >= 2 {
+    let cap = async_present_cap(crate::streamline::fg_active());
+    if SENDS_PRESENTS.load(Ordering::Acquire) >= cap {
         let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        while SENDS_PRESENTS.load(Ordering::Acquire) >= 2 {
+        while SENDS_PRESENTS.load(Ordering::Acquire) >= cap {
             sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -957,6 +1040,50 @@ pub(super) fn sender() {
                         RELAY_MOVED.notify_one();
                     }
                     SENDS_PRESENTS.fetch_sub(1, Ordering::AcqRel);
+                }
+                SendItem::BakeUpload(job) => {
+                    // Run pure host-side texture bookkeeping / tile-mapping steps
+                    // (`Step::Host(_, (0, 0))` such as `note_held`, `levels_changed_after`,
+                    // and `on_demand.uploaded` -> `UpdateTileMappings`) directly on
+                    // `victory-send` (sole owner of `host.queue`) right before executing
+                    // the bake upload list.
+                    for step in &job.steps {
+                        if let Step::Host(work, _) = step {
+                            work();
+                        }
+                    }
+                    let mut cl_buf: [Option<ID3D12CommandList>; 2] = [None, None];
+                    let mut cl_len = 0usize;
+                    let mut prelude_alloc = None;
+                    if let Some(plan) = job.plan.as_ref()
+                        && let Some((pcl, alloc, _)) = record_prelude_pooled(plan, 0)
+                    {
+                        cl_buf[cl_len] = Some(pcl);
+                        cl_len += 1;
+                        prelude_alloc = Some(alloc);
+                    }
+                    if let Some(cl) = job.list {
+                        cl_buf[cl_len] = Some(cl);
+                        cl_len += 1;
+                    }
+                    if cl_len > 0 {
+                        // SAFETY: `host.queue` is owned exclusively by `victory-send`;
+                        // `cl_buf[..cl_len]` are closed direct lists kept live by the
+                        // caller until `bake_fence >= job.ticket`.
+                        unsafe { host.queue.ExecuteCommandLists(&cl_buf[..cl_len]) };
+                    }
+                    if let Some(fence) = bake_fence(host) {
+                        // SAFETY: live fence and queue; monotonic `job.ticket` was
+                        // reserved in exact `SENDS` FIFO order under `host.submitted`.
+                        if let Err(e) = unsafe { host.queue.Signal(fence, job.ticket) } {
+                            fail(format_args!("bake upload Signal({}) failed: {e}", job.ticket));
+                        }
+                    }
+                    let _ = job.done.send(BakeUploadDone {
+                        _plan: job.plan,
+                        prelude: prelude_alloc,
+                        _steps: job.steps,
+                    });
                 }
             }
             SENDS.lock().unwrap_or_else(|e| e.into_inner()).2 += 1;
@@ -2012,7 +2139,8 @@ pub(super) unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HA
             "{context}: SetEventOnCompletion({target}) failed: {e}"
         ));
     }
-    let status = unsafe { WaitForSingleObject(event, INFINITE) };
+    // SAFETY: same live event just armed on this fence.
+    let status = unsafe { wait_event_watchdog(None, event, context) };
     if status != WAIT_OBJECT_0 {
         fail(format_args!("{context}: fence wait failed: {status:?}"));
     }

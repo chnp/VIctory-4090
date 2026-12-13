@@ -484,6 +484,41 @@ static ASYNC_TEX_STATE: (std::sync::Mutex<AsyncTexWake>, std::sync::Condvar) = (
     std::sync::Mutex::new(AsyncTexWake { heap: 0, gpu: 0, seq: 0 }),
     std::sync::Condvar::new(),
 );
+/// Frame index when the draw path (`heap_pass` / `early_textures`) last woke
+/// `victory-heap-textures` (`u64::MAX` = never woken yet). Used by
+/// [`predrain_async_heap_textures`] so active gameplay frames skip the
+/// Present-time pre-drain check in a single relaxed atomic load.
+static LAST_DRAW_WAKE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Whether [`predrain_async_heap_textures`] should inspect live view heaps at
+/// Present time (true during loading/splash/menu frames when the draw path has
+/// not woken `victory-heap-textures` for at least 2 frames).
+fn should_check_predrain(last_draw_wake_frame: u64, frame: u64) -> bool {
+    last_draw_wake_frame == u64::MAX || frame.saturating_sub(last_draw_wake_frame) >= 2
+}
+
+/// Whether Present-time pre-drain should wake `victory-heap-textures` for the
+/// largest live view heap `(heap_at, gpu, writes)` given page-remap/write
+/// activity `noted` and current due-queue depth `pending_due`.
+fn should_predrain_wake(
+    last_seen: (usize, u64, u64),
+    now_seen: (usize, u64, u64),
+    noted: bool,
+    pending_due: u64,
+    frame: u64,
+    last_predrain_frame: u64,
+) -> bool {
+    if now_seen.0 == 0 || now_seen.1 == 0 {
+        return false;
+    }
+    if now_seen.2 == 0 && !noted && pending_due == 0 {
+        return false;
+    }
+    if now_seen != last_seen || noted {
+        return true;
+    }
+    pending_due > 0 && (last_predrain_frame == u64::MAX || frame.saturating_sub(last_predrain_frame) >= 4)
+}
 
 /// Whether non-bake `heap_textures` passes run on the dedicated background
 /// `victory-heap-textures` worker instead of blocking a `victory-list` thread
@@ -520,6 +555,13 @@ pub(crate) fn take_pending_texture_lists() -> Vec<crate::list::Detached> {
 /// Wakes (and lazily spawns) the background `victory-heap-textures` worker for
 /// view heap `heap` identified by its strides GPU address `gpu`.
 fn wake_async_heap_textures(heap: usize, gpu: u64) {
+    wake_async_heap_textures_inner(heap, gpu, true);
+}
+
+fn wake_async_heap_textures_inner(heap: usize, gpu: u64, from_draw: bool) {
+    if from_draw {
+        LAST_DRAW_WAKE_FRAME.store(crate::frame::current(), Ordering::Relaxed);
+    }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("victory-heap-textures".to_owned()).spawn(|| {
@@ -543,14 +585,79 @@ fn wake_async_heap_textures(heap: usize, gpu: u64) {
     ASYNC_TEX_STATE.1.notify_one();
 }
 
+/// Present-driven pre-drain hook (`VICTORY_TEX_PREDRAIN`, on unless `0`):
+/// during loading screens, splash screens, or menus where shaders do not hit
+/// the bindless draw path, the title still populates tens of thousands of
+/// texture descriptors into its main view heap and maps pages via DirectStorage.
+/// Waking `victory-heap-textures` here drains those textures continuously
+/// throughout the loading screen instead of accumulating a 38k+ backlog that
+/// causes white/untextured world geometry on gameplay frame 1.
+/// During active gameplay frames where `draw.rs` already woke the worker, this
+/// returns immediately after a single relaxed atomic load.
+pub(crate) fn predrain_async_heap_textures() {
+    if !async_heap_textures() || !crate::toggled!("VICTORY_TEX_PREDRAIN") {
+        return;
+    }
+    let frame = crate::frame::current();
+    if !should_check_predrain(LAST_DRAW_WAKE_FRAME.load(Ordering::Relaxed), frame) {
+        return;
+    }
+    let Some(heap_at) = crate::descriptor::lent_heap() else {
+        return;
+    };
+    static PREDRAIN_STATE: std::sync::Mutex<((usize, u64, u64), u64)> =
+        std::sync::Mutex::new(((0, 0, 0), u64::MAX));
+    let pending_due = HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
+    let wake = crate::descriptor::with_heap(heap_at, |heap| {
+        let host = heap.host()?;
+        let gpu = host.strides_gpu()?;
+        let (writes, noted) = host.texture_news();
+        let now_seen = (heap_at, gpu, writes);
+        let mut st = PREDRAIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !should_predrain_wake(st.0, now_seen, noted, pending_due, frame, st.1) {
+            return None;
+        }
+        st.0 = now_seen;
+        st.1 = frame;
+        drop(st);
+        host.texture_views_remade();
+        host.texture_slots_flip();
+        Some((heap_at, gpu, writes, noted))
+    })
+    .flatten();
+    if let Some((at, gpu, writes, noted)) = wake {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                frame,
+                writes,
+                noted,
+                pending_due,
+                "loading/present bindless texture pre-drain active (VICTORY_TEX_PREDRAIN=1)"
+            );
+        }
+        wake_async_heap_textures_inner(at, gpu, false);
+    }
+}
+
+/// Only boost `victory-heap-textures` from `BELOW_NORMAL` to `NORMAL` during
+/// initial world-entry loading (`frame < 60 && burst_more`). Once gameplay is
+/// active (`frame >= 60`), keeping the background texture worker at
+/// `BELOW_NORMAL` prevents warp/streaming bursts from preempting `victory-list-*`
+/// and title threads.
+pub(super) fn should_boost_async_tex_priority(burst_more: bool, frame: u64) -> bool {
+    burst_more && frame < 60
+}
+
 fn async_heap_textures_loop() {
     let mut last_seq = 0u64;
     let mut tex_list: Option<HostList> = None;
     let mut burst_more = false;
     let mut priority_boosted = false;
     loop {
-        if burst_more != priority_boosted {
-            priority_boosted = burst_more;
+        let want_boost = should_boost_async_tex_priority(burst_more, crate::frame::current());
+        if want_boost != priority_boosted {
+            priority_boosted = want_boost;
             let prio = if priority_boosted {
                 windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
             } else {
@@ -612,6 +719,21 @@ fn async_heap_textures_loop() {
             let mut q = PENDING_TEX_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             q.0.push(crate::list::Detached::from_host(ready));
             PENDING_TEX_LIST_COUNT.store(q.0.len(), Ordering::Release);
+        }
+        // During loading/splash screens when no bindless 3D draws are feeding
+        // `Host::execute_parts`, flush fallback texture lists directly from this
+        // background worker (never from `victory-send`) so pre-drained fallback
+        // uploads land on the GPU before gameplay frame 1 instead of sitting in
+        // `PENDING_TEX_LISTS`. Active gameplay leaves draining to `execute_parts`.
+        if PENDING_TEX_LIST_COUNT.load(Ordering::Acquire) > 0
+            && should_check_predrain(LAST_DRAW_WAKE_FRAME.load(Ordering::Relaxed), crate::frame::current())
+            && let Some(host) = crate::host::host()
+        {
+            let extra = take_pending_texture_lists();
+            if !extra.is_empty() {
+                let order: Vec<usize> = (0..extra.len()).collect();
+                host.execute_late(extra, order);
+            }
         }
         if ahead_only && !catchup_more {
             burst_more = false;
@@ -829,8 +951,9 @@ static TABLES_PROF: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// Counts/f inside `tables_with_written`:
 /// 0=direct, 1=fresh_hit, 2=fresh_miss, 3=fresh_slots, 4=list_hit, 5=list_cold, 6=rd_skip, 7=rd_run.
 static TABLES_PROF_N: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static OTHER_SLOT_HITS: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn prof_line(frames: f64) {
+pub(crate) fn prof_line(frames: f64, ck: &[f64]) {
     if crate::asked_for!("VICTORY_PROF_TABLES") {
         let p: Vec<f64> = DRAW_PROF
             .iter()
@@ -852,13 +975,11 @@ pub(crate) fn prof_line(frames: f64) {
             .iter()
             .map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames)
             .collect();
-        let ck: Vec<f64> = crate::descriptor::host::LIST_COLD_KIND
-            .iter()
-            .map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames)
-            .collect();
+        // thin::line has already drained these counters for the same window.
+        let other_slot_hits = OTHER_SLOT_HITS.swap(0, Ordering::Relaxed);
         tracing::info!(
-            "tables_prof/f (thread-ms): check={:.1} direct={:.1}({:.0}) key_hit={:.1}(hit={:.0}) prep={:.1} listed={:.1}[hit={:.1} cold={:.1} rd={:.1} tbl={:.1}](lhit={:.0}/lcold={:.0} ot={:.0}/ob={:.0}/pt={:.0}/pb={:.0} exact={:.0} ep_clr={:.2} ov_clr={:.2} rd_skip={:.0}/run={:.0}) cbv_other={:.1} flush={:.1} (miss={:.0} slots={:.0})",
-            t[0], t[1], n[0], t[2], n[1], t[10], t[3], t[6], t[7], t[8], t[9], n[4], n[5], ck[0], ck[1], ck[2], ck[3], ck[6], ck[4], ck[5], n[6], n[7], t[4], t[5], n[2], n[3]
+            "tables_prof/f (thread-ms): check={:.1} direct={:.1}({:.0}) key_hit={:.1}(hit={:.0}) prep={:.1} listed={:.1}[hit={:.1} cold={:.1} rd={:.1} tbl={:.1}](lhit={:.0}/lcold={:.0} ot={:.0}/ob={:.0}/pt={:.0}/pb={:.0} exact={:.0} ep_clr={:.2} ov_clr={:.2} rd_skip={:.0}/run={:.0}) cbv_other={:.1} flush={:.1} (miss={:.0} slots={:.0}) other_slot_hits={other_slot_hits} recycled_slots={:.1}",
+            t[0], t[1], n[0], t[2], n[1], t[10], t[3], t[6], t[7], t[8], t[9], n[4], n[5], ck[0], ck[1], ck[2], ck[3], ck[6], ck[4], ck[5], n[6], n[7], t[4], t[5], n[2], n[3], ck[7]
         );
     }
 }
@@ -4623,10 +4744,10 @@ impl State {
                 crate::texture::BAKING.set(false);
                 if bake_list.has_recorded_work() {
                     bake_list.close();
-                    gpu.execute_sync_internal(bake_list);
+                    gpu.execute_bake_upload(bake_list);
                     bake_list.reset();
                 } else if !sync.publish.is_empty() {
-                    crate::host::settle_for_fence();
+                    gpu.wait_bake_queue_barrier();
                 }
                 for (index, handle, key) in sync.publish {
                     let _ = host.publish_uploaded_slot(index, handle, key);

@@ -184,6 +184,11 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     }
 }
 
+/// R20: the same table may back two roots of one plan. The two groups
+/// can read different entries and test different depth targets. Include
+/// the root slot even when the base, length and all records are identical.
+/// https://learn.microsoft.com/windows/win32/direct3d12/using-descriptor-tables
+///
 /// A reader whose entries of a [`FreshTable`] were brought up to date at the
 /// table's epoch, plus whether those entries read the tested depth target.
 #[derive(Clone, Copy, Default)]
@@ -191,6 +196,7 @@ pub(super) struct ReadyReader {
     pub(super) plan: usize,
     pub(super) tested_depth: usize,
     pub(super) direct_len: u32,
+    pub(super) slot: u8,
     pub(super) stores: bool,
     pub(super) image_stores: bool,
     pub(super) depth: bool,
@@ -199,7 +205,8 @@ pub(super) struct ReadyReader {
 impl ReadyReader {
     #[inline]
     pub(super) fn same_reader(&self, other: &Self) -> bool {
-        self.plan == other.plan
+        self.slot == other.slot
+            && self.plan == other.plan
             && self.direct_len == other.direct_len
             && self.stores == other.stores
             && self.image_stores == other.image_stores

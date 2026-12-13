@@ -1,4 +1,14 @@
-# VIctory-4090
+# VIctory-4090 · RTX 5080 实测分支
+
+此公开 Fork 保留 2026-12-12 在 RTX 5080 16 GB 上测试的 R24 源码。基于 [MrHuangJser/VIctory-4090 的 b0506a46](https://github.com/MrHuangJser/VIctory-4090/commit/b0506a46)，包含本地修改及部分后续上游修复。下方原项目文档中的 4090 数据属于原作者的测试。
+
+**[阅读修改说明和对照数据](docs/rtx5080-r24.md)** · [查看原项目最新代码](https://github.com/MrHuangJser/VIctory-4090) · [English](README_EN.md)
+
+重点是地址复用后的 GPU 数据一致性、纹理上传和帧时间诊断。两次驾驶复测未再看到同一组周期闪影，四次标准路线平均原生帧率没有提升。仍有个别黑色三角形、近镜残影和路口长帧。仅发布兼容层源码、测试和文档，运行需自行准备游戏和所需运行库。
+
+---
+
+## 原项目使用说明
 
 > **语言 / Language**：**简体中文** | [English](README_EN.md)
 

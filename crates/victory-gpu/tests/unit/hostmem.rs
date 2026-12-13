@@ -106,3 +106,24 @@ fn com_tag_charges_and_releases_on_live_d3d12_resource_and_heap() {
         card_before
     );
 }
+
+#[test]
+fn mapped_card_buffer_local_charges_and_releases_hostmem_card_copies() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !host.mapped_card_memory() {
+        return;
+    }
+    let size = 256 << 10;
+    let before = now().pools[Pool::Copies as usize][Place::Card as usize];
+    let (buf, ptr) = host
+        .mapped_card_buffer_local(size, false)
+        .expect("mapped_card_buffer_local");
+    assert!(!ptr.is_null());
+    let during = now().pools[Pool::Copies as usize][Place::Card as usize];
+    assert_eq!(during, before + size);
+    drop(buf);
+    let after = now().pools[Pool::Copies as usize][Place::Card as usize];
+    assert_eq!(after, before);
+}

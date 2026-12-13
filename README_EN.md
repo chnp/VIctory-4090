@@ -1,4 +1,14 @@
-# VIctory-4090
+# VIctory-4090 · RTX 5080 test branch
+
+This public fork preserves the R24 source tested on a 16 GB RTX 5080 on 12 December 2026. It builds on [MrHuangJser/VIctory-4090 at b0506a46](https://github.com/MrHuangJser/VIctory-4090/commit/b0506a46) with local changes and selected later upstream fixes. The 4090 results in the original guide below belong to the upstream author.
+
+**[Changes, measurements and limitations](docs/rtx5080-r24.md#english)** · [Current upstream](https://github.com/MrHuangJser/VIctory-4090) · [简体中文](README.md)
+
+This branch addresses stale GPU state after memory reuse, texture uploads and frame-time diagnostics. Two repeat drives lacked a previously observed periodic shadow dropout. Average native FPS did not improve across the four standard runs. Occasional stretched triangles, close-up trails and junction stalls remain. Supply your own title files and runtimes.
+
+---
+
+## Original project guide
 
 > **Language / 语言**: [简体中文](README.md) | **English**
 

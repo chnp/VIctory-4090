@@ -1076,3 +1076,294 @@ fn merge_buffer_barrier_bits_combines_sync_and_access_and_sanitizes_common() {
     assert_eq!(ab3, 0);
     assert_eq!(aa3, 0);
 }
+
+#[cfg(windows)]
+#[test]
+fn texture_state_and_legacy_access_reject_invalid_direct_queue_bits() {
+    // Valid read combinations stay intact.
+    assert_eq!(crate::host::texture_state(0x20 | 0x40 | 0x80 | 0x800), 0x20 | 0x40 | 0x80 | 0x800);
+    // Valid solo write states stay intact.
+    assert_eq!(crate::host::texture_state(0x4), 0x4);
+    assert_eq!(crate::host::texture_state(0x8), 0x8);
+    assert_eq!(crate::host::texture_state(0x10), 0x10);
+    assert_eq!(crate::host::texture_state(0x400), 0x400);
+    assert_eq!(crate::host::texture_state(0x2000), 0x2000);
+    // Video / RT-AS / VRS / buffer-only bits are stripped.
+    assert_eq!(crate::host::texture_state(0x0100_0000), 0); // SHADING_RATE_SOURCE
+    assert_eq!(crate::host::texture_state(0x0040_0000), 0); // RT_AS
+    assert_eq!(crate::host::texture_state(0x0001_0000), 0); // VIDEO_DECODE_READ
+    // Write+read, multi-write, and RESOLVE_SOURCE+read collapse to COMMON (0).
+    assert_eq!(crate::host::texture_state(0x8 | 0x80), 0);
+    assert_eq!(crate::host::texture_state(0x4 | 0x400), 0);
+    assert_eq!(crate::host::texture_state(0x2000 | 0x80), 0);
+    // `SHADING_RATE` (0x10000) is excluded from legacy per-texture transitions.
+    assert_eq!(texture_access_to_legacy_state(0x10000), None);
+    assert_eq!(texture_access_to_legacy_state(0x80 | 0x10000), None);
+    assert_eq!(texture_access_to_legacy_state(0x80), Some(0x40 | 0x80));
+}
+
+#[cfg(windows)]
+#[test]
+fn split_duplicate_texture_transitions_close_cleanly_on_host_d3d12() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 2,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let mut tex: Option<ID3D12Resource> = None;
+    // SAFETY: valid Texture2D desc on live host device.
+    unsafe {
+        host.device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
+            .expect("create test texture");
+    }
+    let tex = tex.expect("texture");
+    // Splitting two ALL_SUBRESOURCES transitions for the same texture across
+    // separate `ResourceBarrier` calls (as `barrier()` now does) closes cleanly.
+    // SAFETY: valid allocator/list and live texture.
+    unsafe {
+        let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList =
+            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+        let b1 = crate::host::transition(&tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let b2 = crate::host::transition(&tex, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list.ResourceBarrier(&[b1]);
+        list.ResourceBarrier(&[b2]);
+        list.Close().expect("split duplicate texture transitions must close cleanly");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn copy_resource_compatibility_and_subresource_count_handle_partial_and_planar_textures() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    let base = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 4,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    assert_eq!(texture_subresource_count(&base), 4);
+    assert!(copy_resource_compatible(&base, &base));
+
+    // Partial `held_only` host copy has fewer mip levels than the full texture:
+    // direct `CopyResource` is illegal in D3D12 and must be rejected.
+    let mut partial = base;
+    partial.MipLevels = 2;
+    assert_eq!(texture_subresource_count(&partial), 2);
+    assert!(!copy_resource_compatible(&base, &partial));
+
+    // Matching dimensions/mips/samples with typeless/typed formats are compatible.
+    let mut typeless = base;
+    typeless.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    assert!(copy_resource_compatible(&base, &typeless));
+
+    // Mismatched dimensions or MSAA sample counts are rejected.
+    let mut wider = base;
+    wider.Width = 512;
+    assert!(!copy_resource_compatible(&base, &wider));
+    let mut msaa = base;
+    msaa.SampleDesc.Count = 4;
+    assert!(!copy_resource_compatible(&base, &msaa));
+
+    // 3D textures count only mip levels (depth slices are not subresources).
+    let tex3d = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        Width: 32,
+        Height: 32,
+        DepthOrArraySize: 16,
+        MipLevels: 3,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    assert_eq!(texture_subresource_count(&tex3d), 3);
+
+    // Planar depth/stencil and YUV formats double the subresource count.
+    let mut ds = base;
+    ds.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    ds.DepthOrArraySize = 2;
+    assert_eq!(texture_subresource_count(&ds), 4 * 2 * 2);
+    let mut nv12 = base;
+    nv12.Format = DXGI_FORMAT_NV12;
+    nv12.MipLevels = 1;
+    assert_eq!(texture_subresource_count(&nv12), 2);
+
+    // Regression test: `D3D12_TEXTURE_COPY_LOCATION::SubresourceIndex` (`kind == 0`)
+    // only writes the low 32 bits; upper 32 bits of the C++ union hold arbitrary
+    // stack garbage (e.g. `0x0000_7FF7_0000_0000`) and MUST NOT reject valid copies.
+    assert!(copy_location_subresource_in_bounds(0, 0x0000_7FF7_0000_0000, 4));
+    assert!(copy_location_subresource_in_bounds(0, 0xDEAD_BEEF_0000_0003, 4));
+    assert!(!copy_location_subresource_in_bounds(0, 0xDEAD_BEEF_0000_0004, 4));
+    // `PLACED_FOOTPRINT` (`kind == 1`) is a byte offset, not a subresource index.
+    assert!(copy_location_subresource_in_bounds(1, 0x0000_0010_0000_0000, 4));
+}
+
+#[test]
+fn thin_last_ops_ring_formats_recent_32_ops_and_resets_cleanly() {
+    thin::clear_last_ops_for_test();
+    assert_eq!(thin::format_last_ops(), "<none>");
+
+    // Push 40 entries to verify ring wrap keeps the latest 32 in order.
+    for k in 0..40u64 {
+        thin::record_last_op_for_test(0, k, k + 100);
+    }
+    let formatted = thin::format_last_ops();
+    let entries: Vec<&str> = formatted.split(" -> ").collect();
+    assert_eq!(entries.len(), 32);
+    assert_eq!(entries[0], "TOPOLOGY(0x8,0x6c)");
+    assert_eq!(entries[31], "TOPOLOGY(0x27,0x8b)");
+
+    thin::clear_last_ops_for_test();
+    assert_eq!(thin::format_last_ops(), "<none>");
+}
+
+#[cfg(windows)]
+#[test]
+fn buffer_barrier_common_access_before_closes_cleanly_on_host_d3d12() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::host::place::enhanced_barriers(host) {
+        return;
+    }
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 4096,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut buf: Option<ID3D12Resource> = None;
+    // SAFETY: valid default-heap UAV buffer on live host device.
+    unsafe {
+        host.device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+            .expect("create test buffer");
+    }
+    let buf = buf.expect("buffer");
+
+    // Verify all 4 fixed `D3D12_BUFFER_BARRIER` patterns (`indirect.rs`,
+    // `indirect/batch.rs`, `host/place.rs`, `host/check.rs`) using
+    // `D3D12_BARRIER_ACCESS_COMMON` instead of illegal multi-write
+    // `UNORDERED_ACCESS | COPY_DEST` close cleanly on live `D3D12Core.dll`.
+    let cases = [
+        (
+            D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_COMMON,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        ),
+        (
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_COMMON,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        ),
+        (
+            D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_ALL_SHADING,
+            D3D12_BARRIER_ACCESS_COMMON,
+            D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
+        ),
+        (
+            D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COMMON,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+        ),
+    ];
+    // SAFETY: valid allocator, list7, and live buffer resource.
+    unsafe {
+        let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList =
+            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+        let list7: ID3D12GraphicsCommandList7 = windows::core::Interface::cast(&list).unwrap();
+        for (sb, sa, ab, aa) in cases {
+            let bb = D3D12_BUFFER_BARRIER {
+                SyncBefore: sb,
+                SyncAfter: sa,
+                AccessBefore: ab,
+                AccessAfter: aa,
+                pResource: std::mem::ManuallyDrop::new(Some(buf.clone())),
+                Offset: 0,
+                Size: u64::MAX,
+            };
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &bb },
+            };
+            list7.Barrier(&[group]);
+            std::mem::ManuallyDrop::into_inner(bb.pResource);
+        }
+        list.Close().expect("fixed COMMON buffer barriers must close cleanly");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn region_guards_preserve_bc_tails_reinterpret_copies_and_volume_mips() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let bc = CopyShape::new([16, 16, 1], 77);
+    let area = D3D12_BOX { left: 0, top: 0, front: 0, right: 16, bottom: 16, back: 1 };
+    assert!(bc.fits([0; 3], bc, Some(&area)));
+    assert!(!bc.fits([2, 0, 0], bc, Some(&area)));
+    assert!(!bc.fits([4, 0, 0], bc, Some(&area)));
+    assert!(!bc.fits([0; 3], bc, Some(&D3D12_BOX { right: 20, ..area })));
+    assert!(!bc.fits([0; 3], bc, Some(&D3D12_BOX { left: 2, ..area })));
+    assert!(!bc.fits([0; 3], bc, Some(&D3D12_BOX { bottom: 0, ..area })));
+    assert!(!bc.fits([0, 0, u32::MAX], bc, None));
+    // BC4_TYPELESS is 79. The physical tail is still one block.
+    let tail = CopyShape::new([1, 1, 1], 79);
+    assert!(tail.fits([0; 3], CopyShape::new([4, 4, 1], 80), None));
+    let raw = CopyShape::new([4, 4, 1], 3);
+    assert!(bc.fits([0; 3], raw, None));
+    assert!(raw.fits([0; 3], bc, None));
+    assert!(!bc.fits([0; 3], CopyShape::new([5, 4, 1], 3), None));
+    let volume = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, Width: 32, Height: 16,
+        DepthOrArraySize: 8, MipLevels: 3, ..Default::default()
+    };
+    let dst = CopyShape::texture(&volume, 2);
+    assert_eq!(dst.extent, [8, 4, 2]);
+    assert!(dst.fits([0, 0, 1], raw, None));
+    assert!(!dst.fits([0, 0, 2], raw, None));
+    let array = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D24_UNORM_S8_UINT,
+        ..volume
+    };
+    assert_eq!(CopyShape::texture(&array, texture_subresource_count(&array) - 1).extent, [8, 4, 1]);
+    let different_quality = D3D12_RESOURCE_DESC {
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Quality: 1, ..array.SampleDesc },
+        ..array
+    };
+    assert!(!copy_resource_compatible(&array, &different_quality));
+}

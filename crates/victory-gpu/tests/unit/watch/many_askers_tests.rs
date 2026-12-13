@@ -341,7 +341,7 @@ fn no_mapping_is_lost_between_askers() {
             .map(|t| {
                 let number = &number;
                 s.spawn(move || {
-                    for round in 0..120 {
+                    for round in 0..1200 {
                         let block = t * 3 + round % 3;
                         let to = at + block * PAGE;
                         let (before, _) = writes(at, end, true).expect("a view");
@@ -365,7 +365,18 @@ fn no_mapping_is_lost_between_askers() {
                         assert!(number(&written, block) > before, "mapped and written: not told");
                         unsafe { ((to + 9) as *mut u8).write_volatile(round as u8) };
                         let (again, written) = writes(to, to + PAGE, true).expect("a view");
-                        assert!(number(&written, block) > mapped, "written again: not told");
+                        if number(&written, block) <= mapped {
+                            let b = to / PAGE;
+                            let g = super::guard_lock(super::guard_shard(b));
+                            panic!(
+                                "written again: not told at round {round}, block {block}, \
+                                 epoch {mapped} -> {again}, page {}, absent={} held={} protected={} \
+                                 clean={} published={} beside={} opening={}",
+                                number(&written, block), g.absent.contains(b), g.held.contains(b),
+                                g.protected.contains(b), g.clean.contains(b), super::PUBLISHED.any(b, b + 1),
+                                super::BESIDE.any(b, b + 1), super::OPENING.any(b, b + 1),
+                            );
+                        }
                         super::title_memory_unmapping(to, PAGE);
                         unsafe {
                             let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: to as *mut _ };
@@ -397,6 +408,43 @@ fn no_mapping_is_lost_between_askers() {
     writes(at, end, true).expect("a view");
     assert!(super::published(at, end));
     super::title_memory_unmapping(at, BLOCKS * PAGE);
+}
+
+/// A protection probe observed the old placeholder. Its result can arrive
+/// after notification of the new mapping, before the exclusive gate opens.
+#[test]
+fn late_placeholder_result_cannot_hide_a_remapped_view() {
+    let _one = crate::watch::one_view_test();
+    // SAFETY: one page in a private section, mapped here and released below.
+    let view = unsafe {
+        let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, PAGE as u32, std::ptr::null());
+        assert!(!section.is_null());
+        let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE);
+        windows_sys::Win32::Foundation::CloseHandle(section);
+        view
+    };
+    let at = view.Value as usize;
+    assert_ne!(at, 0);
+    let b = at / PAGE;
+    super::title_memory_changed(at, PAGE);
+    {
+        let _gate = super::GUARD_VP_GATE.read().unwrap_or_else(|e| e.into_inner());
+        let mut g = super::guard_lock(super::guard_shard(b));
+        g.absent.insert(b);
+        g.held.insert(b);
+        super::PUBLISHED.set(b);
+    }
+    super::finish_remap(at, PAGE);
+    let stale = super::published(at, at + PAGE);
+    let (mapped, _) = writes(at, at + PAGE, true).expect("mapped view");
+    // SAFETY: the section is writable and our guard observes this write.
+    unsafe { (at as *mut u8).write_volatile(1) };
+    let (_, pages) = writes(at, at + PAGE, true).expect("updated view");
+    super::title_memory_unmapping(at, PAGE);
+    // SAFETY: no further reads or watches on this view.
+    unsafe { UnmapViewOfFile(view) };
+    assert!(!stale, "an old hole was published after the remap");
+    assert!(pages.iter().any(|&(page, n)| page == b && n > mapped));
 }
 
 /// A block's bit goes with everything that makes it the title's to write,

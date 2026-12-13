@@ -888,3 +888,33 @@ fn bench_defer_refresh_with_in_list_writes() {
     );
     list.close();
 }
+
+#[test]
+fn early_ranges_keep_mixed_and_stale_lists_and_distinct_subpage_publications() {
+    use super::{Deferred, EarlyRanges, Step};
+    let len = 4 * PAGE;
+    let base = title(len, false);
+    let watched = Shadow::unbacked(base as u64, memory(len), len as u64, false);
+    watched.update(base, PAGE);
+    assert!(watched.asked_ahead());
+    let mut early = EarlyRanges::default();
+    let mut ranges = Vec::new();
+    let mut list = Deferred::default();
+    let step = |off| Step::Refresh(watched.clone(), base + off, 4096);
+    list.copies.push(step(0));
+    list.copies.push(step(0));
+    list.copies.push(step(8192));
+    list.copies.push(Step::Refresh(watched.clone(), base + PAGE, 0));
+    early.collect(&list, &mut ranges);
+    assert_eq!(ranges, [(base, base + 4096), (base + 8192, base + 12288)]);
+
+    let mut closed = Deferred::default();
+    closed.copies.push(step(2 * PAGE));
+    closed.build_summary();
+    early.collect(&closed, &mut ranges);
+    assert_eq!(ranges.last(), Some(&(base + 2 * PAGE, base + 2 * PAGE + 4096)));
+    closed.copies.push(step(3 * PAGE));
+    early.collect(&closed, &mut ranges);
+    assert_eq!(ranges.last(), Some(&(base + 3 * PAGE, base + 3 * PAGE + 4096)));
+    assert_eq!(ranges.len(), 4);
+}

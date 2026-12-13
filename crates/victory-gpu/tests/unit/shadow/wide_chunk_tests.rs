@@ -33,3 +33,77 @@ fn every_number_is_worked_once_whatever_the_chunk() {
         assert!(worked.iter().all(|w| w.load(Ordering::Relaxed) == 1), "n {n}, single {single}, chunk {chunk}");
     }
 }
+
+#[test]
+fn word_runs_and_update_into_matches_scalar_across_simd_widths_and_tails() {
+    use super::{dword_runs, word_runs_and_update_into, word_runs_into};
+
+    for &len in &[0usize, 4, 8, 60, 64, 68, 252, 256, 260, 512, 772, 4096] {
+        let mut held_orig = vec![0u8; len];
+        let mut title = vec![0u8; len];
+        for (i, b) in held_orig.iter_mut().enumerate() {
+            *b = ((i * 29 + 7) & 0xff) as u8;
+        }
+        title.copy_from_slice(&held_orig);
+        // Mutate a mix of single dwords, 64-byte boundary-crossing runs, and 256-byte straddlers.
+        let words = len / 4;
+        for w in 0..words {
+            let mutate = (w % 17 == 0)
+                || (w % 17 == 1)
+                || (14..=18).contains(&w)
+                || (62..=67).contains(&w)
+                || (120..=195).contains(&w);
+            if mutate {
+                title[w * 4] ^= 0x5A;
+                if w % 3 == 0 {
+                    title[w * 4 + 3] ^= 0xA5;
+                }
+            }
+        }
+        let expected: Vec<(usize, usize)> = dword_runs(0, &title, &held_orig, 0);
+
+        for &base_off in &[0usize, 4096usize] {
+            let expected_off: Vec<(usize, usize)> = expected.iter().map(|&(r, m)| (base_off + r, m)).collect();
+
+            let mut got_runs = Vec::new();
+            word_runs_into(0, &title, &held_orig, base_off, &mut got_runs);
+            assert_eq!(got_runs, expected_off, "word_runs_into mismatch len={len} base_off={base_off}");
+
+            let mut held_mut = held_orig.clone();
+            let mut got_fused = Vec::new();
+            word_runs_and_update_into(0, &title, &mut held_mut, base_off, &mut got_fused);
+            assert_eq!(got_fused, expected_off, "word_runs_and_update_into mismatch len={len} base_off={base_off}");
+            assert_eq!(held_mut, title, "held buffer not updated identically len={len}");
+
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut avx2_runs = Vec::new();
+                // SAFETY: AVX2 checked above; equal 4-byte-multiple lengths.
+                unsafe { super::word_runs_avx2_into(&title, &held_orig, base_off, &mut avx2_runs) };
+                assert_eq!(avx2_runs, expected_off, "avx2 runs mismatch len={len}");
+
+                let mut held_avx2 = held_orig.clone();
+                let mut avx2_fused = Vec::new();
+                // SAFETY: AVX2 checked above; equal 4-byte-multiple lengths.
+                unsafe { super::word_runs_and_update_avx2_into(&title, &mut held_avx2, base_off, &mut avx2_fused) };
+                assert_eq!(avx2_fused, expected_off, "avx2 fused mismatch len={len}");
+                assert_eq!(held_avx2, title, "avx2 held mismatch len={len}");
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let mut avx512_runs = Vec::new();
+                // SAFETY: AVX-512F checked above; equal 4-byte-multiple lengths.
+                unsafe { super::word_runs_avx512_into(&title, &held_orig, base_off, &mut avx512_runs) };
+                assert_eq!(avx512_runs, expected_off, "avx512 runs mismatch len={len}");
+
+                let mut held_avx512 = held_orig.clone();
+                let mut avx512_fused = Vec::new();
+                // SAFETY: AVX-512F checked above; equal 4-byte-multiple lengths.
+                unsafe { super::word_runs_and_update_avx512_into(&title, &mut held_avx512, base_off, &mut avx512_fused) };
+                assert_eq!(avx512_fused, expected_off, "avx512 fused mismatch len={len}");
+                assert_eq!(held_avx512, title, "avx512 held mismatch len={len}");
+            }
+        }
+    }
+}

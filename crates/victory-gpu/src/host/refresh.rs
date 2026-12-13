@@ -44,6 +44,212 @@ impl NoncardedBloom {
     }
 }
 
+/// Generation-tagged flat open-addressing index (`usize` shadow pointer ->
+/// `usize` span slot) replacing `HashMap` on `Batch::spans_at` and
+/// `Batch::pre_front_written`.
+///
+/// `clear()` is O(1) (a single `u32` generation bump; table zeroing happens
+/// only once per 4 billion submissions), eliminating 21+ SwissTable memsets
+/// and control-byte scans per frame across ~23,000 spans/frame in
+/// [`Batch::copy_spans`].
+pub(super) struct SpanIndex {
+    slots: Vec<(usize, u32, u32)>,
+    mask: usize,
+    shift: u32,
+    len: usize,
+    epoch: u32,
+    min_cap: usize,
+}
+
+impl Default for SpanIndex {
+    fn default() -> Self {
+        Self::with_min_capacity(2048)
+    }
+}
+
+impl SpanIndex {
+    pub(super) fn with_min_capacity(min_cap: usize) -> Self {
+        Self {
+            slots: Vec::new(),
+            mask: 0,
+            shift: 0,
+            len: 0,
+            epoch: 1,
+            min_cap: min_cap.max(16).next_power_of_two(),
+        }
+    }
+
+    #[inline]
+    fn hash_slot(key: usize, shift: u32) -> usize {
+        let mut x = key as u64;
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (x >> shift) as usize
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+        let next = self.epoch.wrapping_add(1);
+        if next == 0 {
+            for slot in &mut self.slots {
+                slot.1 = 0;
+            }
+            self.epoch = 1;
+        } else {
+            self.epoch = next;
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_gen_max(&mut self) {
+        self.epoch = u32::MAX;
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, key: &usize) -> bool {
+        self.get(*key).is_some()
+    }
+
+    #[inline]
+    pub(super) fn get(&self, key: usize) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let epoch = self.epoch;
+        let mask = self.mask;
+        let mut i = Self::hash_slot(key, self.shift);
+        loop {
+            let (k, g, v) = self.slots[i];
+            if g != epoch {
+                return None;
+            }
+            if k == key {
+                return Some(v as usize);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            self.min_cap
+        } else {
+            self.slots.len() * 2
+        };
+        let new_mask = new_cap - 1;
+        let new_shift = 64 - new_cap.trailing_zeros();
+        let mut next = vec![(0usize, 0u32, 0u32); new_cap];
+        let old_epoch = self.epoch;
+        for &(k, g, v) in &self.slots {
+            if g != old_epoch {
+                continue;
+            }
+            let mut i = Self::hash_slot(k, new_shift);
+            while next[i].1 != 0 {
+                i = (i + 1) & new_mask;
+            }
+            next[i] = (k, 1, v);
+        }
+        self.slots = next;
+        self.mask = new_mask;
+        self.shift = new_shift;
+        self.epoch = 1;
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, key: usize, value: usize) {
+        if self.slots.is_empty() || (self.len + 1) * 2 > self.slots.len() {
+            if let Some(slot) = self.find_occupied_mut(key) {
+                slot.2 = value as u32;
+                return;
+            }
+            self.grow();
+        }
+        let epoch = self.epoch;
+        let mask = self.mask;
+        let mut i = Self::hash_slot(key, self.shift);
+        loop {
+            let slot = &mut self.slots[i];
+            if slot.1 != epoch {
+                *slot = (key, epoch, value as u32);
+                self.len += 1;
+                return;
+            }
+            if slot.0 == key {
+                slot.2 = value as u32;
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn find_occupied_mut(&mut self, key: usize) -> Option<&mut (usize, u32, u32)> {
+        if self.len == 0 {
+            return None;
+        }
+        let epoch = self.epoch;
+        let mask = self.mask;
+        let mut i = Self::hash_slot(key, self.shift);
+        loop {
+            let g = self.slots[i].1;
+            if g != epoch {
+                return None;
+            }
+            if self.slots[i].0 == key {
+                return Some(&mut self.slots[i]);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    /// Looks up `key`, inserting `make()` on miss. Returns `(value, inserted)`.
+    #[inline]
+    pub(super) fn get_or_insert_with(&mut self, key: usize, make: impl FnOnce() -> usize) -> (usize, bool) {
+        if self.len > 0 {
+            let epoch = self.epoch;
+            let mask = self.mask;
+            let mut i = Self::hash_slot(key, self.shift);
+            loop {
+                let (k, g, v) = self.slots[i];
+                if g != epoch {
+                    if (self.len + 1) * 2 <= self.slots.len() {
+                        let val = make();
+                        self.slots[i] = (key, epoch, val as u32);
+                        self.len += 1;
+                        return (val, true);
+                    }
+                    break;
+                }
+                if k == key {
+                    return (v as usize, false);
+                }
+                i = (i + 1) & mask;
+            }
+        }
+        if self.slots.is_empty() || (self.len + 1) * 2 > self.slots.len() {
+            self.grow();
+        }
+        let val = make();
+        let epoch = self.epoch;
+        let mask = self.mask;
+        let mut i = Self::hash_slot(key, self.shift);
+        while self.slots[i].1 == epoch {
+            i = (i + 1) & mask;
+        }
+        self.slots[i] = (key, epoch, val as u32);
+        self.len += 1;
+        (val, true)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Batch {
     pub(super) refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
@@ -83,7 +289,7 @@ pub(super) struct Batch {
     /// the order the copies first come ([`Batch::copy_spans`]); where each
     /// copy (by address) is in it.
     pub(super) spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-    pub(super) spans_at: ByCopy<usize>,
+    pub(super) spans_at: SpanIndex,
     /// Pre-filtered `(shadow_ptr_key, span_idx)` of non-carded, non-in-place
     /// shadows in `spans`, plus a 4096-bit Bloom filter over their keys so
     /// `cross::stage_noncarded_conflicts` and `cross::collect_noncarded_reads`
@@ -116,7 +322,7 @@ pub(super) struct Batch {
     pub(super) scanned_placed: bool,
     pub(super) pre_front_ready: bool,
     pub(super) front_has_run: bool,
-    pub(super) pre_front_written: ByCopy<u32>,
+    pub(super) pre_front_written: SpanIndex,
     pub(super) pre_front_due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// Ranges whose `shadow.asked_ahead()` became true after `build_summary()`.
     pub(super) extra_ask_ranges: Vec<(usize, usize)>,
@@ -469,27 +675,21 @@ impl Batch {
                         let at = if st.0.0 == key && key != 0 {
                             st.0.1
                         } else {
-                            match this.spans_at.entry(key) {
-                                std::collections::hash_map::Entry::Occupied(at) => *at.get(),
-                                std::collections::hash_map::Entry::Vacant(place) => {
+                            this.spans_at
+                                .get_or_insert_with(key, || {
                                     let idx = this.spans.len();
-                                    place.insert(idx);
                                     if !shadow.carded() && !shadow.in_place() {
                                         this.noncarded_spans.push((key, idx as u32));
                                         this.noncarded_bloom.insert(key);
                                     }
                                     this.spans.push((shadow.clone(), from, to));
                                     this.front_spans.push((key, usize::MAX, 0));
-                                    let given = if this.pre_front_written.is_empty() {
-                                        0
-                                    } else {
-                                        this.pre_front_written.get(&key).copied().unwrap_or(0)
-                                    };
+                                    let given = this.pre_front_written.get(key).unwrap_or(0) as u32;
                                     this.front_given.push(given);
                                     this.front_post_refresh.push(false);
                                     idx
-                                }
-                            }
+                                })
+                                .0
                         };
                         st.0 = (key, at);
                         let span = &mut this.spans[at];
@@ -512,7 +712,7 @@ impl Batch {
                     Step::GpuWrite(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         this.pre_front_written.insert(key, 1);
-                        if let Some(&span_idx) = this.spans_at.get(&key) {
+                        if let Some(span_idx) = this.spans_at.get(key) {
                             this.front_given[span_idx] = 1;
                         }
                         if *len > 0 {
@@ -568,11 +768,9 @@ impl Batch {
                     let at = if b_last.0 == key && key != 0 {
                         b_last.1
                     } else {
-                        match self.spans_at.entry(key) {
-                            std::collections::hash_map::Entry::Occupied(at) => *at.get(),
-                            std::collections::hash_map::Entry::Vacant(place) => {
+                        self.spans_at
+                            .get_or_insert_with(key, || {
                                 let idx = self.spans.len();
-                                place.insert(idx);
                                 if (*flags & 4) != 0 {
                                     self.noncarded_spans.push((key, idx as u32));
                                     self.noncarded_bloom.insert(key);
@@ -580,15 +778,15 @@ impl Batch {
                                 self.spans.push((shadow.clone(), *from, *to));
                                 self.front_spans.push((key, usize::MAX, 0));
                                 let given = if has_pfw {
-                                    self.pre_front_written.get(&key).copied().unwrap_or(0)
+                                    self.pre_front_written.get(key).unwrap_or(0) as u32
                                 } else {
                                     0
                                 };
                                 self.front_given.push(given);
                                 self.front_post_refresh.push(false);
                                 idx
-                            }
-                        }
+                            })
+                            .0
                     };
                     b_last = (key, at);
                     let span = &mut self.spans[at];
@@ -616,6 +814,7 @@ impl Batch {
                 continue;
             }
             if let Some((_, cb)) = &def.coming_bundle {
+                let has_pfw = !self.pre_front_written.is_empty();
                 for (shadow, from, to, flags) in &cb.spans {
                     if (*flags & 8) == 0 && shadow.asked_ahead() && *from < *to {
                         self.extra_ask_ranges.push((*from, *to));
@@ -624,27 +823,25 @@ impl Batch {
                     let at = if last.0 == key && key != 0 {
                         last.1
                     } else {
-                        match self.spans_at.entry(key) {
-                            std::collections::hash_map::Entry::Occupied(at) => *at.get(),
-                            std::collections::hash_map::Entry::Vacant(place) => {
+                        self.spans_at
+                            .get_or_insert_with(key, || {
                                 let idx = self.spans.len();
-                                place.insert(idx);
                                 if (*flags & 4) != 0 {
                                     self.noncarded_spans.push((key, idx as u32));
                                     self.noncarded_bloom.insert(key);
                                 }
                                 self.spans.push((shadow.clone(), *from, *to));
                                 self.front_spans.push((key, usize::MAX, 0));
-                                let given = if self.pre_front_written.is_empty() {
-                                    0
+                                let given = if has_pfw {
+                                    self.pre_front_written.get(key).unwrap_or(0) as u32
                                 } else {
-                                    self.pre_front_written.get(&key).copied().unwrap_or(0)
+                                    0
                                 };
                                 self.front_given.push(given);
                                 self.front_post_refresh.push(false);
                                 idx
-                            }
-                        }
+                            })
+                            .0
                     };
                     last = (key, at);
                     let span = &mut self.spans[at];
@@ -666,6 +863,7 @@ impl Batch {
                 }
             }
             if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
+                let has_pfw = !self.pre_front_written.is_empty();
                 for (shadow, all_from, all_to, pre_from, pre_to, flags) in &summary.spans {
                     if (*flags & 24) == 0 && shadow.asked_ahead() && *all_from < *all_to {
                         self.extra_ask_ranges.push((*all_from, *all_to));
@@ -674,27 +872,25 @@ impl Batch {
                     let at = if last.0 == key && key != 0 {
                         last.1
                     } else {
-                        match self.spans_at.entry(key) {
-                            std::collections::hash_map::Entry::Occupied(at) => *at.get(),
-                            std::collections::hash_map::Entry::Vacant(place) => {
+                        self.spans_at
+                            .get_or_insert_with(key, || {
                                 let idx = self.spans.len();
-                                place.insert(idx);
                                 if (*flags & 4) != 0 {
                                     self.noncarded_spans.push((key, idx as u32));
                                     self.noncarded_bloom.insert(key);
                                 }
                                 self.spans.push((shadow.clone(), *all_from, *all_to));
                                 self.front_spans.push((key, usize::MAX, 0));
-                                let given = if self.pre_front_written.is_empty() {
-                                    0
+                                let given = if has_pfw {
+                                    self.pre_front_written.get(key).unwrap_or(0) as u32
                                 } else {
-                                    self.pre_front_written.get(&key).copied().unwrap_or(0)
+                                    0
                                 };
                                 self.front_given.push(given);
                                 self.front_post_refresh.push(false);
                                 idx
-                            }
-                        }
+                            })
+                            .0
                     };
                     last = (key, at);
                     let span = &mut self.spans[at];
@@ -734,7 +930,7 @@ impl Batch {
                 }
                 for &key in &summary.gpu_writes {
                     self.pre_front_written.insert(key, 1);
-                    if let Some(&at) = self.spans_at.get(&key) {
+                    if let Some(at) = self.spans_at.get(key) {
                         self.front_given[at] = 1;
                     }
                 }
@@ -765,27 +961,21 @@ impl Batch {
                         let at = if last.0 == key && key != 0 {
                             last.1
                         } else {
-                            match self.spans_at.entry(key) {
-                                std::collections::hash_map::Entry::Occupied(at) => *at.get(),
-                                std::collections::hash_map::Entry::Vacant(place) => {
+                            self.spans_at
+                                .get_or_insert_with(key, || {
                                     let idx = self.spans.len();
-                                    place.insert(idx);
                                     if !shadow.carded() && !shadow.in_place() {
                                         self.noncarded_spans.push((key, idx as u32));
                                         self.noncarded_bloom.insert(key);
                                     }
                                     self.spans.push((shadow.clone(), from, to));
                                     self.front_spans.push((key, usize::MAX, 0));
-                                    let given = if self.pre_front_written.is_empty() {
-                                        0
-                                    } else {
-                                        self.pre_front_written.get(&key).copied().unwrap_or(0)
-                                    };
+                                    let given = self.pre_front_written.get(key).unwrap_or(0) as u32;
                                     self.front_given.push(given);
                                     self.front_post_refresh.push(false);
                                     idx
-                                }
-                            }
+                                })
+                                .0
                         };
                         last = (key, at);
                         let span = &mut self.spans[at];
@@ -807,7 +997,7 @@ impl Batch {
                     Step::GpuWrite(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         self.pre_front_written.insert(key, 1);
-                        if let Some(&span_idx) = self.spans_at.get(&key) {
+                        if let Some(span_idx) = self.spans_at.get(key) {
                             self.front_given[span_idx] = 1;
                         }
                         if *len > 0 {
@@ -846,84 +1036,6 @@ impl Batch {
                     }
                     _ => {}
                 }
-            }
-        }
-    }
-
-    /// Merges one additional list (typically `card_steps`'s prepended `own`
-    /// list) into `self.spans` / `self.spans_at`, collecting any newly added
-    /// or widened `asked_ahead()` ranges into `extra_ranges`. Because `own`
-    /// runs at index 0 ahead of all title lists, its `Step::Refresh` steps
-    /// also widen `self.front_spans` directly while keeping `pre_front_ready`
-    /// valid unless `own` itself writes or uploads textures.
-    pub(super) fn add_copy_spans_of(&mut self, list: &HostList, extra_ranges: &mut Vec<(usize, usize)>) {
-        let mut last = (0, 0);
-        for step in &list.deferred().copies {
-            match step {
-                Step::Refresh(shadow, address, len) => {
-                    let (from, to) = (*address, *address + *len);
-                    let key = std::sync::Arc::as_ptr(shadow) as usize;
-                    let (at, added_or_widened) = if last.0 == key && key != 0 {
-                        let span = &mut self.spans[last.1];
-                        let old = (span.1, span.2);
-                        (span.1, span.2) = (span.1.min(from), span.2.max(to));
-                        (last.1, (span.1, span.2) != old)
-                    } else {
-                        match self.spans_at.entry(key) {
-                            std::collections::hash_map::Entry::Occupied(at) => {
-                                let idx = *at.get();
-                                let span = &mut self.spans[idx];
-                                let old = (span.1, span.2);
-                                (span.1, span.2) = (span.1.min(from), span.2.max(to));
-                                (idx, (span.1, span.2) != old)
-                            }
-                            std::collections::hash_map::Entry::Vacant(place) => {
-                                let idx = self.spans.len();
-                                place.insert(idx);
-                                if !shadow.carded() && !shadow.in_place() {
-                                    self.noncarded_spans.push((key, idx as u32));
-                                    self.noncarded_bloom.insert(key);
-                                }
-                                self.spans.push((shadow.clone(), from, to));
-                                if self.pre_front_ready {
-                                    self.front_spans.push((key, usize::MAX, 0));
-                                    self.front_given.push(0);
-                                    self.front_post_refresh.push(false);
-                                }
-                                (idx, true)
-                            }
-                        }
-                    };
-                    last = (key, at);
-                    if self.pre_front_ready && let Some(fspan) = self.front_spans.get_mut(at) {
-                        // `own` runs at index 0 ahead of every title `GpuWrite`.
-                        (fspan.1, fspan.2) = (fspan.1.min(from), fspan.2.max(to));
-                    }
-                    if added_or_widened && shadow.asked_ahead() {
-                        extra_ranges.push((from, to));
-                    }
-                }
-                Step::GpuWrite(shadow, at, len) => {
-                    let key = std::sync::Arc::as_ptr(shadow) as usize;
-                    if *len > 0 {
-                        self.gpu_write_ranges.push((key, *at, at.saturating_add(*len)));
-                    }
-                    if self.pre_front_ready {
-                        self.pre_front_written.insert(key, 1);
-                        if let Some(&span_idx) = self.spans_at.get(&key) {
-                            self.front_spans[span_idx] = (key, usize::MAX, 0);
-                            self.front_given[span_idx] = 1;
-                            self.front_post_refresh[span_idx] = true;
-                        }
-                    }
-                }
-                Step::Texture(..) | Step::Placed(..) | Step::Copy(..) | Step::Run(..) => {
-                    self.pre_front_ready = false;
-                    if matches!(step, Step::Placed(_)) {
-                        self.has_placed = true;
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -977,7 +1089,7 @@ impl Batch {
             return;
         }
         if !self.ahead_spans.is_empty()
-            && let Some(&idx) = self.spans_at.get(&key)
+            && let Some(idx) = self.spans_at.get(key)
             && let Some(&(from, to)) = self.ahead_spans.get(idx)
             && from <= address
             && end <= to
@@ -1017,7 +1129,7 @@ impl Batch {
             self.last_ahead = (0, 0, 0);
         }
         if !self.ahead_spans.is_empty()
-            && let Some(&idx) = self.spans_at.get(&key)
+            && let Some(idx) = self.spans_at.get(key)
             && let Some(slot) = self.ahead_spans.get_mut(idx)
         {
             *slot = (usize::MAX, 0);
@@ -1275,7 +1387,7 @@ impl Batch {
                 self.front_spans
                     .drain(..)
                     .filter(|s| s.1 < s.2)
-                    .filter_map(|(key, from, to)| Some((*self.spans_at.get(&key)?, from, to))),
+                    .filter_map(|(key, from, to)| Some((self.spans_at.get(key)?, from, to))),
             );
         }
         self.front = true;

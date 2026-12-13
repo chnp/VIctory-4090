@@ -76,9 +76,9 @@ fn pack_copy_tasks_handles_empty_exact_and_zero_length() {
 #[test]
 fn streaming_wc_copy_matches_bytewise_across_alignments() {
     let src: Vec<u8> = (0..4096usize).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
-    for dst_off in [0usize, 1, 7, 15, 16, 31, 32] {
+    for dst_off in [0usize, 1, 7, 15, 16, 31, 32, 33, 63, 64] {
         for src_off in [0usize, 3, 17] {
-            for len in [0usize, 1, 31, 128, 255, 256, 257, 513, 1024, 1537] {
+            for len in [0usize, 1, 31, 63, 64, 128, 255, 256, 257, 320, 513, 1024, 1537] {
                 let mut dst = vec![0xAAu8; dst_off + len + 64];
                 // SAFETY: slices are disjoint and within allocated bounds.
                 unsafe {
@@ -93,6 +93,40 @@ fn streaming_wc_copy_matches_bytewise_across_alignments() {
                 assert!(dst[..dst_off].iter().all(|&b| b == 0xAA));
                 assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
                 assert!(dst[dst_off + len..].iter().all(|&b| b == 0xAA));
+            }
+        }
+    }
+}
+
+#[test]
+fn pack_pairs_matches_scalar_across_lengths_and_unaligned_src() {
+    let raw: Vec<u8> = (0..512usize).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+    for src_byte_off in [0usize, 1, 2, 3] {
+        for start_off in [0u32, 0x1004, u32::MAX - 16] {
+            for count in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 64, 65] {
+                let mut got = vec![[0xDEAD_BEEFu32, 0xCAFE_BABEu32]; count + 2];
+                // SAFETY: `raw` holds `src_byte_off + count * 4 <= 263 < 512` bytes,
+                // and `got` holds `count + 2` entries with sentinels around `[1..1 + count]`.
+                unsafe {
+                    pack_pairs(
+                        raw.as_ptr().add(src_byte_off).cast::<u32>(),
+                        start_off,
+                        got.as_mut_ptr().add(1),
+                        count,
+                    );
+                }
+                assert_eq!(got[0], [0xDEAD_BEEF, 0xCAFE_BABE]);
+                assert_eq!(got[count + 1], [0xDEAD_BEEF, 0xCAFE_BABE]);
+                for i in 0..count {
+                    let b = src_byte_off + i * 4;
+                    let expected_word = u32::from_le_bytes([raw[b], raw[b + 1], raw[b + 2], raw[b + 3]]);
+                    let expected_off = start_off.wrapping_add((i * 4) as u32);
+                    assert_eq!(
+                        got[1 + i],
+                        [expected_off, expected_word],
+                        "mismatch at i={i} count={count} src_byte_off={src_byte_off} start_off={start_off:#x}"
+                    );
+                }
             }
         }
     }

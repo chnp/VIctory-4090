@@ -1537,15 +1537,23 @@ fn texture_floor_scales_with_vram_budget() {
     assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
 }
 
-/// The texture queue's line: the budget less 768 MiB or 5 %, never under
-/// 90 % of it.
+/// The texture queue's line: on `< 14 GiB` budgets, the budget less 768 MiB or
+/// 5%, never under 90%; on `>= 14 GiB` budgets (16–24+ GiB cards), capped at
+/// `86%` strictly below `BarHeapPool`'s `90%` / `HWRT`'s `91%` / `BAR`'s `92%`
+/// cutoffs so texture streaming never evicts `BAR` mid-drive.
 #[test]
 fn room_line_follows_the_budget() {
     const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
     // 10,600 MB: 768 MiB free (92.8 %), not 1,060 MB.
     assert_eq!(line_for(10_600 * MIB), 9_832 * MIB);
-    // 24 GB: 5 % free.
-    assert_eq!(line_for(24_000 * MIB), 22_800 * MIB);
+    // 16–24 GiB (`>= 14 GiB` DXGI budget): capped at 86% (< 90% BarHeapPool cutoff).
+    let b16 = 15 * GIB;
+    assert_eq!(line_for(b16), b16 / 100 * 86);
+    assert!(line_for(b16) < b16 / 100 * 90);
+    let b24 = 24_000 * MIB;
+    assert_eq!(line_for(b24), b24 / 100 * 86);
+    assert!(line_for(b24) < b24 / 100 * 90);
     // 6 GB: 90 % (768 MiB would be more than a tenth).
     assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
     assert_eq!(line_for(0), 0);
@@ -1588,7 +1596,8 @@ fn unsupported_frame_generation_uses_the_conservative_texture_limit() {
     let b16 = 15 * GIB;
     assert_eq!(room_line_for(b16, None, true, true), b16 / 100 * 85);
     let b24 = 21_600 * MIB;
-    assert_eq!(room_line_for(b24, None, true, true), b24 - 2 * GIB);
+    assert_eq!(room_line_for(b24, None, true, true), b24 / 100 * 86);
+    assert!(room_line_for(b24, None, false, false) < b24 / 100 * 90);
 }
 
 /// The room kept for render targets goes once the world's targets are
@@ -2174,4 +2183,55 @@ fn slot_evict_backoff_defers_empty_scans_but_allows_forced_flush() {
     assert!(slot_evict_backoff_due(false, 10_000, 10_000));
     assert!(!slot_evict_backoff_due(false, 10_000, 15_000));
     assert!(slot_evict_backoff_due(true, 10_000, 15_000));
+}
+
+#[test]
+fn slot_evict_next_backoff_ramps_5s_10s_15s_on_zero_evictions_and_resets() {
+    // Unforced, under budget, 0 evicted -> ramps 5s -> 10s -> 15s -> 15s cap
+    // regardless of how many bindless-pinned slots were kept.
+    assert_eq!(slot_evict_next_backoff(false, false, 0, 0, 10_000), (1, 15_000));
+    assert_eq!(slot_evict_next_backoff(false, false, 0, 1, 20_000), (2, 30_000));
+    assert_eq!(slot_evict_next_backoff(false, false, 0, 2, 30_000), (3, 45_000));
+    assert_eq!(slot_evict_next_backoff(false, false, 0, 3, 50_000), (3, 65_000));
+
+    // Any actual eviction resets immediately.
+    assert_eq!(slot_evict_next_backoff(false, false, 1, 3, 50_000), (0, 0));
+    // Over-budget pressure resets immediately.
+    assert_eq!(slot_evict_next_backoff(false, true, 0, 3, 50_000), (0, 0));
+    // Forced F7/F8 flush resets immediately.
+    assert_eq!(slot_evict_next_backoff(true, false, 0, 2, 50_000), (0, 0));
+}
+
+#[test]
+fn let_go_idle_phase_budget_scales_calm_vs_pressured_vs_forced() {
+    use std::time::Duration;
+    // Calm Green & under line: bounded to 16,384 entries / 4 ms per phase.
+    assert_eq!(let_go_idle_phase_budget(false, false, false), (16_384, Duration::from_millis(4)));
+    // Over line or Yellow/Red zone: uncapped entries, 12 ms across 512-entry chunks.
+    assert_eq!(let_go_idle_phase_budget(false, true, false), (usize::MAX, Duration::from_millis(12)));
+    assert_eq!(let_go_idle_phase_budget(false, false, true), (usize::MAX, Duration::from_millis(12)));
+    assert_eq!(let_go_idle_phase_budget(false, true, true), (usize::MAX, Duration::from_millis(12)));
+    // Forced F7/F8 flush: unbounded.
+    assert_eq!(let_go_idle_phase_budget(true, false, false), (usize::MAX, Duration::MAX));
+}
+
+#[cfg(windows)]
+#[test]
+fn evictable_slot_policy_reclaims_unmapped_bindless_without_touching_live_mapped_slots() {
+    use crate::descriptor::should_evict_slot_entry;
+
+    // Recently seen in a draw's table -> NEVER evict even if unmapped or trusted.
+    assert!(!should_evict_slot_entry(true, false, false, true, true, false));
+    assert!(!should_evict_slot_entry(false, false, true, true, true, false));
+    // Unblocked table-bound idle slot -> evict.
+    assert!(should_evict_slot_entry(false, false, false, false, false, true));
+    // Live/mapped bindless slot with SAMPLED_EVICT=0 -> NEVER evict.
+    assert!(!should_evict_slot_entry(false, true, false, false, false, true));
+    // Wholly-unmapped bindless slot with SAMPLED_EVICT=0 -> check again at detach.
+    assert!(should_evict_slot_entry(false, true, false, true, false, true));
+    // Non-bindless block (e.g. dynamic pin / non-title slot) -> NEVER evict even if unmapped.
+    assert!(!should_evict_slot_entry(false, true, true, true, true, false));
+    // SAMPLED_EVICT=1 (trusted): evicts only unsampled bindless slots.
+    assert!(should_evict_slot_entry(false, true, false, false, true, false));
+    assert!(!should_evict_slot_entry(false, true, false, false, true, true));
 }

@@ -135,3 +135,17 @@ fn late_signs_extend_the_idle_lease_without_shortening_it() {
     assert!(!take_movie_plane(until + 1));
     reset_gate();
 }
+
+#[test]
+fn dlss_fg_only_requires_ready_and_proxied_swapchain() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_ready = FG_READY.swap(false, AcqRel);
+    let prev_proxied = SWAP_CHAIN_PROXIED.swap(false, AcqRel);
+    assert!(!dlss_fg_only());
+    FG_READY.store(true, Release);
+    assert!(!dlss_fg_only());
+    SWAP_CHAIN_PROXIED.store(true, Release);
+    assert!(dlss_fg_only());
+    FG_READY.store(prev_ready, Release);
+    SWAP_CHAIN_PROXIED.store(prev_proxied, Release);
+}

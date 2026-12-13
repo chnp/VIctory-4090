@@ -16,6 +16,10 @@
 //!   our own code does (the entries of our own import table: every contended
 //!   lock, condition and park of the standard library is a `WaitOnAddress`),
 //!   each with the thread that woke it and where it waited;
+//! - with VICTORY_TIMELINE_MAPS=1, samples of up to two callers of
+//!   CopyPageMappings as well as submitters, with thread cycle counters.
+//!   A missing sample or a flat counter alone cannot distinguish ready
+//!   from blocked. This mode adds sampling overhead and requires a timeline.
 //! - kernel calls on the address space that took long;
 //! - the card: when each submission began and ended on it (timestamps).
 //!
@@ -34,7 +38,7 @@ pub use hooks::import;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) use record::{called, card_wait, on, polled, presented, sent, ticks, title_thread, told};
+pub(crate) use record::{called, card_wait, mapping_thread, on, polled, presented, sent, ticks, title_thread, told};
 
 /// A dependency observed at this instant. The id is process-local.
 #[inline(always)]

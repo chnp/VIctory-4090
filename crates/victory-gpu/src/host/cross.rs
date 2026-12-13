@@ -46,6 +46,13 @@
 //!    waits (`a68x`: `0/204` `popwatch` blips, `0` drops on full 28-switch repro;
 //!    `a69g`: `29.28 FPS`, `gpu_wait 1.10 ms`, `28,488 MB` peak commit;
 //!    `a69h`/`a69i`: 2/2 consecutive `0`-drop pier QA passes).
+//!
+//! R19, P19: the pre-upload ring took about 486 MiB more than reached
+//! CopyBufferRegion in 43 windows. The command recorder used to subtract
+//! forwarded bytes *after* copying them into the ring. Subtract the same
+//! exact half-open intervals before packing, in both front and deferred
+//! uploads. Preserve writer order, fences and the full dirty journal.
+//! https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-copybufferregion
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -75,6 +82,77 @@ pub(super) struct CrossOp {
     pub(super) writer: Arc<Shadow>,
     pub(super) lo: usize,
     pub(super) hi: usize,
+}
+
+/// Only the destination shadow matters. Two views of the same title address
+/// can have different buffers. The plan is final after the last settle.
+pub(super) struct UploadCuts<'a> {
+    ops: &'a [CrossOp],
+    index: std::cell::OnceCell<Vec<(usize, usize, usize)>>,
+}
+
+static TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+impl<'a> UploadCuts<'a> {
+    pub(super) fn new(ops: &'a [CrossOp]) -> Self {
+        Self { ops, index: Default::default() }
+    }
+
+    fn trim(&self, key: usize, dirty: &mut crate::shadow::DirtyRuns) {
+        if self.ops.is_empty() || dirty.runs.is_empty() {
+            return;
+        }
+        let cuts = self.index.get_or_init(|| {
+            let mut cuts: Vec<_> = self.ops.iter()
+                .map(|op| (Arc::as_ptr(&op.reader) as usize, op.lo, op.hi))
+                .collect();
+            cuts.sort_unstable();
+            cuts
+        });
+        let before = dirty.bytes;
+        subtract_forwarded(key, dirty, cuts);
+        if dirty.bytes < before && crate::watch::prof_refresh() {
+            TRIMMED_BYTES.fetch_add((before - dirty.bytes) as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Both inputs are sorted. Keep a cut spanning a gap for the next run.
+/// The copied-page stamps stay intact: GPU forwarding supplies the holes.
+fn subtract_forwarded(key: usize, dirty: &mut crate::shadow::DirtyRuns, cuts: &[(usize, usize, usize)]) {
+    let mut i = cuts.partition_point(|&(reader, ..)| reader < key);
+    if cuts.get(i).is_none_or(|c| c.0 != key) {
+        return;
+    }
+    let mut kept = Vec::new();
+    let mut removed = 0;
+    for &(from, to) in &dirty.runs {
+        let mut cursor = from;
+        while let Some(&(reader, lo, hi)) = cuts.get(i) {
+            if reader != key || lo >= to {
+                break;
+            }
+            if hi > cursor && hi > lo {
+                if cursor < lo {
+                    kept.push((cursor, lo));
+                    cursor = lo;
+                }
+                removed += hi.min(to) - cursor;
+                cursor = hi.min(to);
+            }
+            if hi > to {
+                break;
+            }
+            i += 1;
+        }
+        if cursor < to {
+            kept.push((cursor, to));
+        }
+    }
+    if removed != 0 {
+        dirty.runs = kept;
+        dirty.bytes -= removed;
+    }
 }
 
 /// One mapped transient upload slice (backed by a persistent 32 MiB Resizable
@@ -254,23 +332,65 @@ fn cross_bar_room(host: &Host, alloc: u64) -> bool {
     if BAR_CROSS_BYTES.load(Ordering::Relaxed).saturating_add(alloc) > BAR_CROSS_POOL_MOST {
         return false;
     }
+    let pct = super::send::bar_budget_percent();
     host.video_memory()
-        .is_none_or(|[budget, used, ..]| budget == 0 || u128::from(used + alloc) * 100 < u128::from(budget) * 82)
+        .is_none_or(|[budget, used, ..]| budget == 0 || u128::from(used + alloc) * 100 < u128::from(budget) * pct)
 }
 
 /// How many completely idle slabs of a given backing (`on_card` BAR VRAM vs
 /// SysRAM) [`trim`] keeps warm to prevent repeated 32 MiB allocation churn
 /// when concurrent in-flight submissions transiently span two slabs.
-fn slab_keep_target(on_card: bool, critical_commit: bool, vram_tight: bool, small_shared: bool) -> usize {
+///
+/// When `promote_sys_to_bar` is true (`BAR_CROSS_BYTES == 0` after an earlier
+/// temporary VRAM spike evicted BAR, and VRAM has now recovered below the
+/// hysteresis threshold), idle SysRAM slabs are dropped (`0`) so the next
+/// `take_pooled_upload` heals back onto `GPU_UPLOAD` BAR slabs instead of
+/// staying permanently stuck at `BAR 0 MB` for the remainder of the session.
+fn slab_keep_target(
+    on_card: bool,
+    critical_commit: bool,
+    vram_tight: bool,
+    small_shared: bool,
+    promote_sys_to_bar: bool,
+) -> usize {
     if on_card {
         if vram_tight { 0 } else { 2 }
-    } else if critical_commit {
+    } else if critical_commit || promote_sys_to_bar {
         0
     } else if small_shared {
         1
     } else {
         2
     }
+}
+
+/// Samples whether local VRAM usage has recovered enough (below
+/// `bar_budget_percent() - 2%` hysteresis with 32 MiB slab headroom) to
+/// promote `CROSS_RING` back from SysRAM slabs to ReBAR `GPU_UPLOAD` slabs,
+/// throttled to once every 5 seconds to prevent oscillation.
+fn vram_recovered_for_bar_cached() -> bool {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static RECOVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = super::now_ms();
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) >= 5000
+        && LAST_MS
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let promote_pct = super::send::bar_budget_percent().saturating_sub(2).max(50);
+        let ok = crate::host::host().is_some_and(|h| {
+            h.mapped_card_memory()
+                && h.video_memory().is_none_or(|[budget, used, ..]| {
+                    budget == 0
+                        || u128::from(used.saturating_add(RING_SLAB_BYTES as u64)) * 100
+                            < u128::from(budget) * promote_pct
+                })
+        });
+        RECOVERED.store(ok, Ordering::Relaxed);
+        return ok;
+    }
+    RECOVERED.load(Ordering::Relaxed)
 }
 
 /// Samples whether local VRAM usage is tight (`>= 85%`), throttled to once per
@@ -286,9 +406,10 @@ fn vram_tight_cached() -> bool {
             .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
+        let tight_pct = (super::send::bar_budget_percent() + 3).min(94);
         let tight = crate::host::host()
             .and_then(|h| h.video_memory())
-            .is_some_and(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 85);
+            .is_some_and(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * tight_pct);
         TIGHT.store(tight, Ordering::Relaxed);
         return tight;
     }
@@ -522,13 +643,15 @@ fn return_pooled_uploads(uploads: Vec<PooledUpload>) {
 pub(super) fn trim() {
     let critical = crate::residency::critical_commit();
     let small_shared = crate::residency::shared_is_small();
-    let vram_tight = if BAR_CROSS_BYTES.load(Ordering::Relaxed) > 0 {
+    let has_bar = BAR_CROSS_BYTES.load(Ordering::Relaxed) > 0;
+    let vram_tight = if has_bar {
         vram_tight_cached()
     } else {
         false
     };
-    let keep_bar = slab_keep_target(true, critical, vram_tight, small_shared);
-    let keep_sys = slab_keep_target(false, critical, vram_tight, small_shared);
+    let promote_sys_to_bar = !has_bar && cross_bar_on() && !critical && vram_recovered_for_bar_cached();
+    let keep_bar = slab_keep_target(true, critical, vram_tight, small_shared, false);
+    let keep_sys = slab_keep_target(false, critical, vram_tight, small_shared, promote_sys_to_bar);
     let mut evicted = Vec::new();
     {
         let mut ring = CROSS_RING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1590,7 +1713,7 @@ pub(super) fn collect_noncarded_reads(
                 return;
             }
             let key = Arc::as_ptr(shadow) as usize;
-            if let Some(&span_idx) = batch.spans_at.get(&key) {
+            if let Some(span_idx) = batch.spans_at.get(key) {
                 let slot = span_to_out[span_idx];
                 if slot != u32::MAX {
                     let entry = &mut out[slot as usize];
@@ -1650,6 +1773,7 @@ pub(super) fn stage_noncarded_conflicts(
     host: &Host,
     batch: &mut Batch,
     writers: &[(Arc<Shadow>, usize, usize)],
+    cuts: &UploadCuts<'_>,
     uploads: &mut Vec<PreUpload>,
 ) -> Option<u64> {
     if batch.spans.is_empty() && writers.is_empty() {
@@ -1757,7 +1881,7 @@ pub(super) fn stage_noncarded_conflicts(
                 if !any_noncarded_span || !batch.noncarded_bloom.might_contain(key) {
                     continue;
                 }
-                let Some(&idx) = batch.spans_at.get(&key) else {
+                let Some(idx) = batch.spans_at.get(key) else {
                     continue;
                 };
                 let slot = span_slot[idx];
@@ -1779,7 +1903,7 @@ pub(super) fn stage_noncarded_conflicts(
                 if !batch.noncarded_bloom.might_contain(key) {
                     continue;
                 }
-                let Some(&idx) = batch.spans_at.get(&key) else {
+                let Some(idx) = batch.spans_at.get(key) else {
                     continue;
                 };
                 let slot = span_slot[idx];
@@ -2013,10 +2137,16 @@ pub(super) fn stage_noncarded_conflicts(
             probe(0, dirty_jobs.len());
         }
         for (job, cell) in dirty_jobs.into_iter().zip(slots.0) {
-            let Some(dirty) = cell.into_inner() else {
+            let Some(mut dirty) = cell.into_inner() else {
                 continue;
             };
             if job.is_case_a {
+                if !dirty.runs.is_empty() {
+                    cuts.trim(job.key, &mut dirty);
+                    if dirty.runs.is_empty() {
+                        batch.spans[job.idx].0.commit_dirty_runs(&dirty);
+                    }
+                }
                 if dirty.runs.is_empty() {
                     batch.front_spans[job.idx] = (job.key, usize::MAX, 0);
                     batch.ahead.insert(job.key, (job.r_from, job.r_to));
@@ -2219,6 +2349,7 @@ pub(super) fn stage_noncarded_conflicts(
 pub(super) fn stage_deferred_preuploads(
     host: &Host,
     batch: &mut Batch,
+    cuts: &UploadCuts<'_>,
     uploads: &mut Vec<PreUpload>,
 ) -> Option<(u64, Vec<(Arc<Shadow>, usize, usize)>)> {
     if batch.deferred_preupload.is_empty() {
@@ -2246,8 +2377,13 @@ pub(super) fn stage_deferred_preuploads(
         if u_from >= u_to {
             continue;
         }
-        let dirty = dst.dirty_free_runs(&batch.ahead_snap, u_from, u_to - u_from);
+        let mut dirty = dst.dirty_free_runs(&batch.ahead_snap, u_from, u_to - u_from);
         if dirty.runs.is_empty() {
+            continue;
+        }
+        cuts.trim(Arc::as_ptr(&dst) as usize, &mut dirty);
+        if dirty.runs.is_empty() {
+            dst.commit_dirty_runs(&dirty);
             continue;
         }
         if total_bytes.saturating_add(dirty.bytes) <= MAX_DEFERRED_UPLOAD_BYTES {
@@ -2586,6 +2722,26 @@ pub(super) fn record_into(
                     }]);
                 }
             }
+            // Both barrier paths consume the same packed, already clipped runs.
+            // Each offset is relative to this upload's own ring reservation.
+            let mut record_uploads = || {
+                for u in &uploads {
+                    for (dst, runs) in &u.items {
+                        for &(a, b, src_off) in runs {
+                            let len = (b - a) as u64;
+                            list.CopyBufferRegion(
+                                &dst.buffer,
+                                dst.offset(a as u64),
+                                &u.upload.buffer,
+                                (u.upload.base_offset + src_off) as u64,
+                                len,
+                            );
+                            bytes_copied += len;
+                            pre_upload_bytes += len;
+                        }
+                    }
+                }
+            };
             if pure_enhanced && let Some(list7) = &list7 {
                 // Pure Enhanced Barriers path: zero mixed legacy `ResourceBarrier`
                 // calls, pre-batched upload-to-op transitions, stack-batched
@@ -2607,53 +2763,7 @@ pub(super) fn record_into(
                             .or_insert((BufRef::UploadDst(ui, ii), CrossBufState::CopyDest));
                     }
                 }
-                let mut segs: Vec<(usize, usize)> = Vec::new();
-                let mut next_segs: Vec<(usize, usize)> = Vec::new();
-                for u in uploads.iter() {
-                    for (dst, runs) in &u.items {
-                        for &(run_from, run_to, src_off) in runs {
-                            if run_to <= run_from {
-                                continue;
-                            }
-                            segs.clear();
-                            segs.push((run_from, run_to));
-                            for op in ops {
-                                if !Arc::ptr_eq(&op.reader, dst) || op.hi <= run_from || op.lo >= run_to {
-                                    continue;
-                                }
-                                next_segs.clear();
-                                for &(a, b) in &segs {
-                                    if b <= op.lo || a >= op.hi {
-                                        next_segs.push((a, b));
-                                    } else {
-                                        if a < op.lo {
-                                            next_segs.push((a, op.lo));
-                                        }
-                                        if op.hi < b {
-                                            next_segs.push((op.hi, b));
-                                        }
-                                    }
-                                }
-                                std::mem::swap(&mut segs, &mut next_segs);
-                                if segs.is_empty() {
-                                    break;
-                                }
-                            }
-                            for &(a, b) in &segs {
-                                let len = (b - a) as u64;
-                                list.CopyBufferRegion(
-                                    &dst.buffer,
-                                    dst.offset(a as u64),
-                                    &u.upload.buffer,
-                                    (u.upload.base_offset + src_off + (a - run_from)) as u64,
-                                    len,
-                                );
-                                bytes_copied += len;
-                                pre_upload_bytes += len;
-                            }
-                        }
-                    }
-                }
+                record_uploads();
                 // Pre-batch upload destinations whose first `ops` role is `writer`.
                 if !state_map.is_empty() && !ops.is_empty() {
                     let flip = prebatch_upload_writers(
@@ -2800,53 +2910,7 @@ pub(super) fn record_into(
                             .or_insert((BufRef::UploadDst(ui, ii), D3D12_RESOURCE_STATE_COPY_DEST));
                     }
                 }
-                let mut segs: Vec<(usize, usize)> = Vec::new();
-                let mut next_segs: Vec<(usize, usize)> = Vec::new();
-                for u in uploads.iter() {
-                    for (dst, runs) in &u.items {
-                        for &(run_from, run_to, src_off) in runs {
-                            if run_to <= run_from {
-                                continue;
-                            }
-                            segs.clear();
-                            segs.push((run_from, run_to));
-                            for op in ops {
-                                if !Arc::ptr_eq(&op.reader, dst) || op.hi <= run_from || op.lo >= run_to {
-                                    continue;
-                                }
-                                next_segs.clear();
-                                for &(a, b) in &segs {
-                                    if b <= op.lo || a >= op.hi {
-                                        next_segs.push((a, b));
-                                    } else {
-                                        if a < op.lo {
-                                            next_segs.push((a, op.lo));
-                                        }
-                                        if op.hi < b {
-                                            next_segs.push((op.hi, b));
-                                        }
-                                    }
-                                }
-                                std::mem::swap(&mut segs, &mut next_segs);
-                                if segs.is_empty() {
-                                    break;
-                                }
-                            }
-                            for &(a, b) in &segs {
-                                let len = (b - a) as u64;
-                                list.CopyBufferRegion(
-                                    &dst.buffer,
-                                    dst.offset(a as u64),
-                                    &u.upload.buffer,
-                                    (u.upload.base_offset + src_off + (a - run_from)) as u64,
-                                    len,
-                                );
-                                bytes_copied += len;
-                                pre_upload_bytes += len;
-                            }
-                        }
-                    }
-                }
+                record_uploads();
                 // 2. Cross-shadow GPU-to-GPU copies from in-flight writers to readers.
                 for (i, op) in ops.iter().enumerate() {
                     let w_raw = op.writer.buffer.as_raw() as usize;
@@ -3016,6 +3080,10 @@ pub(super) fn give_back(work: CrossWork) {
 }
 
 pub(super) fn log(frames: f64) {
+    if crate::watch::prof_refresh() {
+        let trimmed_bytes = TRIMMED_BYTES.swap(0, Ordering::Relaxed);
+        tracing::info!(trimmed_bytes, "cross-shadow pre-upload bytes supplied by GPU forwards");
+    }
     let s: [u64; 15] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
     if s.iter().all(|&n| n == 0) {
         return;

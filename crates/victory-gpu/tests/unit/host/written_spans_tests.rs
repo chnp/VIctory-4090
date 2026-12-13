@@ -66,3 +66,53 @@ fn what_is_written_is_refreshed_ahead_up_to_its_write_and_to_title_writes() {
     found.sort_unstable();
     assert_eq!(found, [(1, 10, 40), (4, 7, 9)]);
 }
+
+#[test]
+fn span_index_handles_insert_get_clear_growth_and_gen_wrap() {
+    use super::SpanIndex;
+
+    let mut idx = SpanIndex::with_min_capacity(16);
+    assert!(idx.is_empty());
+    assert_eq!(idx.get(0x1000), None);
+
+    // Insert 400 aligned heap-like keys + 64 small sequential keys (forces multiple grows).
+    for i in 0..400usize {
+        let key = 0x1_0000_0000usize + i * 0x40;
+        assert_eq!(idx.get_or_insert_with(key, || i), (i, true));
+        assert_eq!(idx.get_or_insert_with(key, || 999_999), (i, false));
+    }
+    for i in 0..64usize {
+        idx.insert(i, 10_000 + i);
+    }
+    assert!(!idx.is_empty());
+    for i in 0..400usize {
+        assert_eq!(idx.get(0x1_0000_0000usize + i * 0x40), Some(i));
+    }
+    for i in 0..64usize {
+        assert_eq!(idx.get(i), Some(10_000 + i));
+    }
+    // Overwrite existing key.
+    idx.insert(42, 77_777);
+    assert_eq!(idx.get(42), Some(77_777));
+
+    // O(1) generation clear invalidates every prior key.
+    idx.clear();
+    assert!(idx.is_empty());
+    assert_eq!(idx.get(42), None);
+    assert_eq!(idx.get(0x1_0000_0000), None);
+
+    // Re-insert cleanly after clear.
+    assert_eq!(idx.get_or_insert_with(42, || 5), (5, true));
+    assert_eq!(idx.get(42), Some(5));
+
+    // Verify u32::MAX generation wrap-around cleanly resets stale tags.
+    idx.force_gen_max();
+    idx.insert(0x2000, 123);
+    assert_eq!(idx.get(0x2000), Some(123));
+    idx.clear();
+    assert!(idx.is_empty());
+    assert_eq!(idx.get(0x2000), None);
+    assert_eq!(idx.get(42), None);
+    assert_eq!(idx.get_or_insert_with(0x2000, || 456), (456, true));
+    assert_eq!(idx.get(0x2000), Some(456));
+}

@@ -935,6 +935,22 @@ impl Host {
         frame: u64,
         video: bool,
     ) -> Option<bool> {
+        self.present_placed_with(texture, state, overlay, placement, frame, video, None)
+    }
+
+    /// [`Host::present_placed`] with optional pre-captured DLSS-G frame inputs
+    /// snapshotted synchronously on `victory-submit` for async Present handoff.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_placed_with(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        placement: [crate::compose::Placement; 2],
+        frame: u64,
+        video: bool,
+        captured_fg: Option<crate::streamline::CapturedFg>,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let base_view = crate::compose::view(&desc);
@@ -1370,6 +1386,7 @@ impl Host {
                     size: [width, height],
                 },
                 video,
+                captured_fg,
             );
             let called = crate::streamline::present_called(&presenting);
             #[cfg(feature = "diagnostics")]
@@ -1398,6 +1415,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let black = probe.is_some_and(|b| crate::capture::black(&b));
             crate::sampled::wake_pending();
+            crate::draw::predrain_async_heap_textures();
             #[cfg(feature = "diagnostics")]
             return Some(black);
             #[cfg(not(feature = "diagnostics"))]

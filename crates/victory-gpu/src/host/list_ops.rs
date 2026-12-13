@@ -13,6 +13,15 @@ pub(super) fn coming_at_submit() -> bool {
     crate::toggled!("VICTORY_COMING_AT_SUBMIT")
 }
 
+/// Count of `ID3D12GraphicsCommandList::Close()` `E_INVALIDARG` failures
+/// recovered cleanly into empty closed command lists during this process.
+static RECOVERED_INVALID_CLOSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn recovered_invalid_closes() -> u64 {
+    RECOVERED_INVALID_CLOSES.load(Ordering::Relaxed)
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -129,6 +138,7 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        crate::list::flush_state_barriers(self);
         self.left_open[0].store(0, Ordering::Release);
         self.leave_mesh();
         if self.has_twins.load(Ordering::Relaxed) {
@@ -184,10 +194,95 @@ impl HostList {
         self.wbi_close();
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            let thread = std::thread::current();
+            let thread_name = thread.name().unwrap_or("<unnamed>");
+            let title_calls = self.title_calls.load(Ordering::Relaxed);
+            let copies = self.deferred().copies.len();
+            let states = self.states.lock().unwrap_or_else(|err| err.into_inner()).len();
+            let twins = self.twins.lock().unwrap_or_else(|err| err.into_inner()).len();
+            let enhanced = self.enhanced_list7().is_some();
+            let last_ops = crate::list::thin::format_last_ops();
+            let device_ok = host().is_some_and(|h| {
+                let _ = h.log_messages();
+                // SAFETY: plain device status query.
+                unsafe { h.device.GetDeviceRemovedReason() }.is_ok()
+            });
+            const MAX_RECOVERED_CLOSES: u64 = 16;
+            if e.code() == windows::Win32::Foundation::E_INVALIDARG
+                && device_ok
+                && RECOVERED_INVALID_CLOSES.load(Ordering::Relaxed) < MAX_RECOVERED_CLOSES
+            {
+                self.quarantine_invalid_close();
+                let recovered = RECOVERED_INVALID_CLOSES.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::error!(
+                    error = %e,
+                    thread = thread_name,
+                    title_calls,
+                    copies,
+                    states,
+                    twins,
+                    enhanced,
+                    recovered,
+                    last_ops = %last_ops,
+                    "host command list Close() returned E_INVALIDARG; quarantined list into no-op (preserving bottom-of-pipe writes)"
+                );
+                return;
+            }
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({e}): a command recorded into it was invalid \
+                 [thread={thread_name} title_calls={title_calls} copies={copies} states={states} \
+                 twins={twins} enhanced={enhanced} last_ops={last_ops}]"
             ));
         }
+    }
+
+    /// Whether `Close()` failed with `E_INVALIDARG` and this `HostList` was
+    /// quarantined into a no-op (must never be submitted to `ExecuteCommandLists`
+    /// or recycled back into `IDLE`).
+    pub(crate) fn is_poisoned_close(&self) -> bool {
+        self.poisoned_close.load(Ordering::Acquire)
+    }
+
+    /// Quarantines a command list whose `Close()` failed with `E_INVALIDARG`
+    /// while the D3D12 device is still healthy: discards all recorded GPU
+    /// transitions and deferred uploads/readbacks (so global host texture state
+    /// tracking never drifts), preserves CPU-side bottom-of-pipe `writes`
+    /// (`write32`/`write64`) so title synchronization never deadlocks, and marks
+    /// the list so submission omits it from `ExecuteCommandLists` and
+    /// recycle/reset drops it cleanly instead of calling `Reset()` on the
+    /// failed COM object (which retail `D3D12Core.dll` rejects with `E_INVALIDARG`).
+    fn quarantine_invalid_close(&self) {
+        if self.has_coming.swap(false, Ordering::AcqRel)
+            && let Some((_, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            coming.wait();
+        }
+        self.recycle_read_backs();
+        {
+            let mut deferred = self.deferred();
+            deferred.clear_keeping_writes();
+            deferred.build_summary();
+        }
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.has_twins.swap(false, Ordering::Relaxed) {
+            self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        self.has_prelude_uploads.store(false, Ordering::Relaxed);
+        self.has_pending_writes.store(false, Ordering::Relaxed);
+        self.batch_write_state.store(0, Ordering::Relaxed);
+        self.has_placed.store(false, Ordering::Relaxed);
+        self.mesh_bound.store(false, Ordering::Relaxed);
+        self.upscale.store(0, Ordering::Relaxed);
+        self.hudless.store(0, Ordering::Relaxed);
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        {
+            self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.wbi_ops.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        self.give_prelude();
+        self.poisoned_close.store(true, Ordering::Release);
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -671,6 +766,10 @@ impl HostList {
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
+    pub(crate) fn settle_texture(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        self.settle(copy, wanted);
+    }
+
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         crate::list::flush_state_barriers(self);
         let wanted = legal_for(copy.flags(), wanted);

@@ -84,6 +84,7 @@ the logs and what to include.
 | `VICTORY_DLSS_REACTIVE` | `0` | on | `0`: the title's reactive mask is not given to DLSS |
 | `VICTORY_FSR_PATH` | `1` | off | the title's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS; Series S only, at `quality` or `dlaa` (see Frame generation alone) |
 | `VICTORY_FRAMEGEN_HUDLESS` | `0` | on (with `VICTORY_FRAMEGEN=1`) | `0`: no colour without the interface is copied or tagged on Series X (generated frames then warp the interface) |
+| `VICTORY_CARD_METER_DLSS` | `1` | off | Time the SR inputs, evaluation and optional HUD-less copy on the GPU. Requires the card meter (on by default). |
 | `VICTORY_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
 
 ## How it works
@@ -309,6 +310,16 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
 For initialized synthetic inputs, output readback, nonzero failure exits and
 bounded warm-up/timing measurements, see [the deterministic SR check](upscaler-validation.md)
 (`victory upscaler-check --validate`). The existing `--device` check remains a smoke test.
+
+For in-game measurements use `VICTORY_CARD_METER_DLSS=1` and look for
+`DLSS GPU intervals inside lists`. Divide the sum of `total_us` by the sum
+of `samples` for each pass. `DlssInputs` covers resource preparation and
+transitions, `DlssSr` covers work recorded by Streamline and `HudlessCopy`
+appears only when a separate pre-UI copy is recorded. With a separate UI
+plane the latter can be absent. These intervals are already in the list
+totals. The card meter reads them about a second late and can miss samples
+when its ring fills. They include GPU stalls. They exclude the CPU cost of
+recording and the proxy's frame generation at present.
 
 ## RTX 20 and 30 cards: DLSS Enabler (a mod, not ours)
 
